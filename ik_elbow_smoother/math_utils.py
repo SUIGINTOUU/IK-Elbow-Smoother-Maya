@@ -1,0 +1,1366 @@
+# -*- coding: utf-8 -*-
+"""Pure-Python math core for IK Elbow Smoother.
+
+Zero third-party dependencies (standard library `math` & `dataclasses` only).
+Provides:
+- 3D vector and quaternion operations matching Maya's right-handed convention
+- Law of Cosines two-bone elbow geometry (distance <-> elbow angle)
+- C2-continuous Soft-Knee compression (tanh knee) to prevent 180 deg IK pop
+- Smoothstep / Smootherstep blending & boundary fade-in/out ramps
+- Zero-phase 1D Gaussian filter (symmetric kernel + reflect padding)
+- Closed-form spherical clavicle swing solver to absorb reach without detaching hand
+- Full sequence solver & before/after pop/velocity diagnostics
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import List, Optional, Sequence, Tuple
+
+Vec3 = Tuple[float, float, float]
+Quat = Tuple[float, float, float, float]  # (x, y, z, w) matching Maya MQuaternion
+
+EPS = 1e-8
+
+
+# ---------------------------------------------------------------------------
+# Basic 3D vector utilities
+# ---------------------------------------------------------------------------
+
+def vec_add(a: Vec3, b: Vec3) -> Vec3:
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def vec_sub(a: Vec3, b: Vec3) -> Vec3:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def vec_scale(v: Vec3, s: float) -> Vec3:
+    return (v[0] * s, v[1] * s, v[2] * s)
+
+
+def vec_dot(a: Vec3, b: Vec3) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def vec_cross(a: Vec3, b: Vec3) -> Vec3:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def vec_len_sq(v: Vec3) -> float:
+    return v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+
+
+def vec_len(v: Vec3) -> float:
+    return math.sqrt(vec_len_sq(v))
+
+
+def vec_dist(a: Vec3, b: Vec3) -> float:
+    return vec_len(vec_sub(a, b))
+
+
+def vec_norm(v: Vec3) -> Vec3:
+    length = vec_len(v)
+    if length < EPS:
+        return (0.0, 0.0, 0.0)
+    inv = 1.0 / length
+    return (v[0] * inv, v[1] * inv, v[2] * inv)
+
+
+def clamp(value: float, lo: float, hi: float) -> float:
+    if value < lo:
+        return lo
+    if value > hi:
+        return hi
+    return value
+
+
+def median(values: Sequence[float]) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+def percentile(values: Sequence[float], q: float) -> float:
+    """Linearly interpolated percentile in [0.0, 1.0]."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 1:
+        return ordered[0]
+    pos = clamp(q, 0.0, 1.0) * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
+def robust_rest_bone_length(lengths: Sequence[float]) -> float:
+    """Estimate un-stretched rigid bone length even when some frames have stretchy IK active.
+
+    - If the arm is rigid (Stretchy=0, max <= 1.015 * min), returns the exact median.
+    - If stretchy frames exist (e.g. rig auto-stretches past 100% reach), returns the
+      5th percentile so stretched frames never inflate the rest length.
+    """
+    valid = [x for x in lengths if x > EPS]
+    if not valid:
+        return 0.0
+    lo = min(valid)
+    hi = max(valid)
+    if hi > lo * 1.015:
+        return percentile(valid, 0.05)
+    return median(valid)
+
+
+# ---------------------------------------------------------------------------
+# Quaternion utilities (right-handed, matching Maya MQuaternion(x, y, z, w))
+# ---------------------------------------------------------------------------
+
+IDENTITY_QUAT: Quat = (0.0, 0.0, 0.0, 1.0)
+
+
+def quat_from_axis_angle(axis: Vec3, angle_rad: float) -> Quat:
+    """Create unit quaternion (x, y, z, w) for right-handed rotation around `axis`."""
+    if abs(angle_rad) < 1e-12:
+        return IDENTITY_QUAT
+    ax = vec_norm(axis)
+    if vec_len_sq(ax) < EPS:
+        return IDENTITY_QUAT
+    half = 0.5 * angle_rad
+    s = math.sin(half)
+    c = math.cos(half)
+    return (ax[0] * s, ax[1] * s, ax[2] * s, c)
+
+
+def quat_from_two_vectors(u: Vec3, v: Vec3) -> Quat:
+    """Shortest-arc quaternion rotating direction `u` onto direction `v`."""
+    un = vec_norm(u)
+    vn = vec_norm(v)
+    if vec_len_sq(un) < EPS or vec_len_sq(vn) < EPS:
+        return IDENTITY_QUAT
+    d = clamp(vec_dot(un, vn), -1.0, 1.0)
+    if d > 1.0 - 1e-10:
+        return IDENTITY_QUAT
+    if d < -1.0 + 1e-10:
+        # 180 deg flip: pick any stable orthogonal axis
+        ortho = vec_cross((1.0, 0.0, 0.0), un)
+        if vec_len_sq(ortho) < 1e-6:
+            ortho = vec_cross((0.0, 1.0, 0.0), un)
+        return quat_from_axis_angle(ortho, math.pi)
+    axis = vec_cross(un, vn)
+    angle = math.acos(d)
+    return quat_from_axis_angle(axis, angle)
+
+
+def quat_rotate_vec(q: Quat, v: Vec3) -> Vec3:
+    """Rotate 3D vector `v` by unit quaternion `q` (matches Maya `MVector * q.asMatrix()`)."""
+    qx, qy, qz, qw = q
+    q_xyz = (qx, qy, qz)
+    t = vec_scale(vec_cross(q_xyz, v), 2.0)
+    return vec_add(vec_add(v, vec_scale(t, qw)), vec_cross(q_xyz, t))
+
+
+def quat_angle_deg(q: Quat) -> float:
+    """Return rotation magnitude in degrees for unit quaternion `q`."""
+    qw = clamp(abs(q[3]), 0.0, 1.0)
+    return math.degrees(2.0 * math.acos(qw))
+
+
+# ---------------------------------------------------------------------------
+# Smoothstep, Soft-Knee & Law of Cosines
+# ---------------------------------------------------------------------------
+
+def smoothstep(edge0: float, edge1: float, x: float) -> float:
+    """C1 cubic Hermite smoothstep interpolation in [0, 1]."""
+    if edge1 <= edge0:
+        return 1.0 if x >= edge1 else 0.0
+    t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def smootherstep(edge0: float, edge1: float, x: float) -> float:
+    """C2 quintic smoothstep (zero 1st and 2nd derivatives at endpoints)."""
+    if edge1 <= edge0:
+        return 1.0 if x >= edge1 else 0.0
+    t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+
+def law_of_cosines_elbow_angle(l1: float, l2: float, dist: float) -> float:
+    """Compute interior elbow angle in radians via Law of Cosines.
+
+    Returns pi (180 deg) when arm is completely straight (dist >= l1 + l2),
+    and 0 when folded back completely (dist <= |l1 - l2|).
+    """
+    denom = 2.0 * l1 * l2
+    if denom < EPS:
+        return math.pi
+    d_clamped = clamp(dist, abs(l1 - l2), l1 + l2)
+    cos_theta = (l1 * l1 + l2 * l2 - d_clamped * d_clamped) / denom
+    return math.acos(clamp(cos_theta, -1.0, 1.0))
+
+
+def distance_from_elbow_angle(l1: float, l2: float, angle_rad: float) -> float:
+    """Inverse Law of Cosines: shoulder-to-wrist distance from interior elbow angle."""
+    val = l1 * l1 + l2 * l2 - 2.0 * l1 * l2 * math.cos(clamp(angle_rad, 0.0, math.pi))
+    return math.sqrt(max(0.0, val))
+
+
+def soft_knee_compress(
+    dist: float,
+    max_length: float,
+    knee_ratio: float = 0.92,
+    cap_ratio: float = 0.985,
+) -> float:
+    """C2-continuous soft-knee limiter preventing arm distance from hitting 100% straight.
+
+    Below `knee_ratio * max_length`, distance passes through untouched.
+    Above the knee, excess reach is compressed monotonically via `h * tanh(u / h)`,
+    which guarantees:
+    - C0 value continuity at knee
+    - C1 slope = 1.0 at knee (no sharp corner)
+    - C2 curvature = 0.0 at knee (no acceleration kink)
+    - Strictly bounded below `cap_ratio * max_length` even for large over-extension.
+    """
+    if max_length <= EPS:
+        return dist
+    r_cap = clamp(cap_ratio, 0.55, 0.999)
+    r_knee = clamp(knee_ratio, 0.50, r_cap - 1e-4)
+
+    d_knee = r_knee * max_length
+    d_cap = r_cap * max_length
+    if dist <= d_knee:
+        return dist
+
+    headroom = d_cap - d_knee
+    excess = dist - d_knee
+    return d_knee + headroom * math.tanh(excess / headroom)
+
+
+# ---------------------------------------------------------------------------
+# Zero-phase Gaussian filter
+# ---------------------------------------------------------------------------
+
+def gaussian_kernel_1d(sigma: float) -> List[float]:
+    """Build a normalized symmetric 1D Gaussian kernel (zero phase shift)."""
+    if sigma <= 1e-5:
+        return [1.0]
+    radius = max(1, int(math.ceil(3.0 * sigma)))
+    inv_2s2 = 1.0 / (2.0 * sigma * sigma)
+    weights = [math.exp(-(k * k) * inv_2s2) for k in range(-radius, radius + 1)]
+    total = sum(weights)
+    return [w / total for w in weights]
+
+
+def _reflect_index(idx: int, length: int) -> int:
+    """Mirror out-of-bounds index safely into [0, length - 1] (reflect padding)."""
+    if length <= 1:
+        return 0
+    while idx < 0 or idx >= length:
+        if idx < 0:
+            idx = -idx
+        if idx >= length:
+            idx = 2 * (length - 1) - idx
+    return idx
+
+
+def gaussian_smooth_zero_phase(values: Sequence[float], sigma: float) -> List[float]:
+    """Apply symmetric zero-phase 1D Gaussian smoothing with reflect boundary padding."""
+    n = len(values)
+    if n <= 1 or sigma <= 1e-5:
+        return list(values)
+
+    kernel = gaussian_kernel_1d(sigma)
+    radius = len(kernel) // 2
+    out = [0.0] * n
+    for i in range(n):
+        acc = 0.0
+        for offset in range(-radius, radius + 1):
+            src_i = _reflect_index(i + offset, n)
+            acc += values[src_i] * kernel[offset + radius]
+        out[i] = acc
+    return out
+
+
+def compute_boundary_fade(num_frames: int, fade_in: int, fade_out: int) -> List[float]:
+    """Compute per-frame [0, 1] boundary envelope using C2 smootherstep ramps."""
+    if num_frames <= 0:
+        return []
+    if num_frames == 1:
+        return [1.0]
+
+    fi = max(0, int(fade_in))
+    fo = max(0, int(fade_out))
+    # Ensure ramps do not invert on very short ranges
+    if fi + fo >= num_frames:
+        half = max(0, (num_frames - 1) // 2)
+        fi = min(fi, half)
+        fo = min(fo, num_frames - 1 - fi)
+
+    weights = [1.0] * num_frames
+    if fi > 0:
+        for i in range(fi):
+            weights[i] *= smootherstep(0.0, float(fi), float(i))
+    if fo > 0:
+        for k in range(fo):
+            idx = num_frames - 1 - k
+            weights[idx] *= smootherstep(0.0, float(fo), float(k))
+    return weights
+
+
+# ---------------------------------------------------------------------------
+# Clavicle spherical inverse swing solver
+# ---------------------------------------------------------------------------
+
+def solve_clavicle_swing(
+    clav_pos: Vec3,
+    shoulder_pos: Vec3,
+    target_pos: Vec3,
+    current_dist: float,
+    target_dist: float,
+    clavicle_share: float = 0.65,
+    max_angle_deg: float = 12.0,
+) -> Tuple[Quat, float, Vec3]:
+    """Solve shortest-arc world rotation for clavicle to absorb shoulder-target distance delta.
+
+    Uses closed-form Law of Cosines on triangle (clav_pos, shoulder_pos, target_pos)
+    so the shoulder travels along its rigid sphere around `clav_pos` toward (or gently
+    away from) `target_pos`, preserving hand grip as much as possible.
+
+    Returns:
+        (world_swing_quat, applied_angle_deg, new_shoulder_pos)
+    """
+    share = clamp(clavicle_share, 0.0, 1.0)
+    max_rad = math.radians(max(0.0, max_angle_deg))
+    if share <= 1e-6 or max_rad <= 1e-6:
+        return IDENTITY_QUAT, 0.0, shoulder_pos
+
+    delta_d = target_dist - current_dist
+    if abs(delta_d) < 1e-7:
+        return IDENTITY_QUAT, 0.0, shoulder_pos
+
+    v0 = vec_sub(shoulder_pos, clav_pos)
+    u = vec_sub(target_pos, clav_pos)
+    r_c = vec_len(v0)
+    d_ct = vec_len(u)
+    if r_c < 1e-5 or d_ct < 1e-5:
+        return IDENTITY_QUAT, 0.0, shoulder_pos
+
+    cross_vu = vec_cross(v0, u)
+    sin_phi = vec_len(cross_vu) / (r_c * d_ct)
+    # Near-collinear guard: smoothly damp clavicle swing when shoulder already points
+    # directly toward or away from target (avoiding axis flip / instability).
+    collinear_guard = smoothstep(0.02, 0.12, sin_phi)
+    if collinear_guard <= 1e-6:
+        return IDENTITY_QUAT, 0.0, shoulder_pos
+
+    axis = vec_norm(cross_vu)
+    denom = 2.0 * r_c * d_ct
+    cos_phi0 = clamp((r_c * r_c + d_ct * d_ct - current_dist * current_dist) / denom, -1.0, 1.0)
+    phi0 = math.acos(cos_phi0)
+
+    # Goal shoulder-to-target distance assigned to the clavicle
+    d_goal = max(1e-5, current_dist + share * delta_d)
+    # Clamp d_goal to physically reachable spherical distance [|D - R_c|, D + R_c]
+    d_min_sphere = abs(d_ct - r_c)
+    d_max_sphere = d_ct + r_c
+    d_goal_clamped = clamp(d_goal, d_min_sphere, d_max_sphere)
+
+    cos_phi_goal = clamp(
+        (r_c * r_c + d_ct * d_ct - d_goal_clamped * d_goal_clamped) / denom,
+        -1.0,
+        1.0,
+    )
+    phi_goal = math.acos(cos_phi_goal)
+
+    # Positive delta_phi rotates v0 toward u (shortens shoulder-to-target distance)
+    raw_delta_phi = (phi0 - phi_goal) * collinear_guard
+    # C-infinity soft angle cap via tanh (no hard clipping jerk)
+    clamped_delta_phi = max_rad * math.tanh(raw_delta_phi / max_rad)
+
+    q_world = quat_from_axis_angle(axis, clamped_delta_phi)
+    v_new = quat_rotate_vec(q_world, v0)
+    new_shoulder_pos = vec_add(clav_pos, v_new)
+    return q_world, math.degrees(abs(clamped_delta_phi)), new_shoulder_pos
+
+
+# ---------------------------------------------------------------------------
+# Sequence parameters, diagnostics & full pipeline solver
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SmoothParams:
+    """User-configurable parameters for IK Elbow Smoother."""
+
+    knee_ratio: float = 0.92          # Soft-knee activation ratio (0.50 .. cap_ratio)
+    cap_ratio: float = 0.985          # Max allowed arm extension ratio (< 1.0)
+    gaussian_sigma: float = 2.5       # Zero-phase Gaussian sigma in frames (0 = off)
+    smooth_start_ratio: float = 0.72  # Below this ratio, bent gestures stay untouched
+    clavicle_share: float = 0.65      # Fraction of correction absorbed by clavicle
+    max_clavicle_angle_deg: float = 12.0  # Soft max clavicle compensation angle (deg)
+    fade_in_frames: int = 0           # Boundary smootherstep ramp-in length
+    fade_out_frames: int = 0          # Boundary smootherstep ramp-out length
+    layer_weight: float = 1.0         # Weight applied to Additive AnimLayer [0, 1]
+    key_mode: str = "sparse_adaptive" # "sparse_adaptive" | "existing_keys_only" | "every_frame"
+    sparse_pos_tol: float = 0.08      # Sparse Hermite tolerance for IK translate (cm)
+    sparse_rot_tol: float = 0.25      # Sparse Hermite tolerance for clavicle rotate (deg)
+    prefer_existing_keys: bool = True # Snap adaptive sparse keys onto existing keyframes when close
+
+
+@dataclass
+class ArmMetrics:
+    """Quantitative diagnostics for an IK arm animation segment."""
+
+    bone_l1: float
+    bone_l2: float
+    max_arm_length: float
+    max_extension_ratio: float
+    over_knee_frame_count: int
+    near_straight_frame_count: int    # frames with ratio >= 0.985
+    max_elbow_angle_deg: float
+    max_angular_velocity_deg: float   # max |d(angle)/dt| deg/frame
+    rms_angular_accel_deg: float      # RMS |d2(angle)/dt2| deg/frame^2 (pumping / pop score)
+    max_angular_accel_deg: float      # peak |d2(angle)/dt2| deg/frame^2 (sharp IK pop spike)
+    ratios: List[float] = field(default_factory=list)
+    elbow_angles_deg: List[float] = field(default_factory=list)
+
+
+@dataclass
+class SequenceSolveResult:
+    """Output of the pure-math IK elbow smoothing solver."""
+
+    bone_l1: float
+    bone_l2: float
+    max_arm_length: float
+    raw_distances: List[float]
+    target_distances: List[float]
+    clavicle_world_quats: List[Quat]
+    clavicle_angles_deg: List[float]
+    predicted_shoulder_positions: List[Vec3]
+    ik_world_deltas: List[Vec3]
+    predicted_target_positions: List[Vec3]
+    max_ik_offset: float
+    max_clavicle_angle_deg: float
+    before_metrics: ArmMetrics
+    after_metrics: ArmMetrics
+
+
+def compute_arm_metrics(
+    bone_l1: float,
+    bone_l2: float,
+    shoulder_positions: Sequence[Vec3],
+    target_positions: Sequence[Vec3],
+    knee_ratio: float = 0.92,
+) -> ArmMetrics:
+    """Evaluate extension ratios, elbow angles, velocities, and pop-spike acceleration."""
+    max_len = bone_l1 + bone_l2
+    n = len(shoulder_positions)
+    if n == 0 or max_len <= EPS:
+        return ArmMetrics(
+            bone_l1=bone_l1,
+            bone_l2=bone_l2,
+            max_arm_length=max_len,
+            max_extension_ratio=0.0,
+            over_knee_frame_count=0,
+            near_straight_frame_count=0,
+            max_elbow_angle_deg=0.0,
+            max_angular_velocity_deg=0.0,
+            rms_angular_accel_deg=0.0,
+            max_angular_accel_deg=0.0,
+        )
+
+    ratios: List[float] = []
+    angles_deg: List[float] = []
+    over_knee = 0
+    near_straight = 0
+
+    for sh, tg in zip(shoulder_positions, target_positions):
+        d = vec_dist(sh, tg)
+        r = d / max_len
+        ratios.append(r)
+        if r > knee_ratio:
+            over_knee += 1
+        if r >= 0.985:
+            near_straight += 1
+        angles_deg.append(math.degrees(law_of_cosines_elbow_angle(bone_l1, bone_l2, d)))
+
+    velocities = [abs(angles_deg[i + 1] - angles_deg[i]) for i in range(n - 1)]
+    accels = [
+        abs(angles_deg[i + 1] - 2.0 * angles_deg[i] + angles_deg[i - 1])
+        for i in range(1, n - 1)
+    ]
+
+    max_vel = max(velocities) if velocities else 0.0
+    max_acc = max(accels) if accels else 0.0
+    rms_acc = math.sqrt(sum(a * a for a in accels) / len(accels)) if accels else 0.0
+
+    return ArmMetrics(
+        bone_l1=bone_l1,
+        bone_l2=bone_l2,
+        max_arm_length=max_len,
+        max_extension_ratio=max(ratios),
+        over_knee_frame_count=over_knee,
+        near_straight_frame_count=near_straight,
+        max_elbow_angle_deg=max(angles_deg),
+        max_angular_velocity_deg=max_vel,
+        rms_angular_accel_deg=rms_acc,
+        max_angular_accel_deg=max_acc,
+        ratios=ratios,
+        elbow_angles_deg=angles_deg,
+    )
+
+
+def compute_ik_residual_delta(
+    shoulder_pos: Vec3,
+    target_pos: Vec3,
+    target_dist: float,
+) -> Vec3:
+    """Compute world-space IK wrist translation delta so ||(target+delta) - shoulder|| == target_dist."""
+    vec = vec_sub(target_pos, shoulder_pos)
+    cur_dist = vec_len(vec)
+    if cur_dist < EPS:
+        return (0.0, 0.0, 0.0)
+    diff = target_dist - cur_dist
+    if abs(diff) < 1e-9:
+        return (0.0, 0.0, 0.0)
+    direction = vec_scale(vec, 1.0 / cur_dist)
+    return vec_scale(direction, diff)
+
+
+def solve_elbow_smoothing_sequence(
+    shoulder_positions: Sequence[Vec3],
+    elbow_positions: Sequence[Vec3],
+    wrist_positions: Sequence[Vec3],
+    target_positions: Sequence[Vec3],
+    params: SmoothParams,
+    clavicle_positions: Optional[Sequence[Vec3]] = None,
+) -> SequenceSolveResult:
+    """Run full pure-math IK elbow smoothing pipeline across a sampled frame range.
+
+    Pipeline:
+    1. Measure robust rigid bone lengths L1, L2 (median across frames).
+    2. Compute raw shoulder-to-IK-target distances d_raw(t).
+    3. Soft-knee compress d_raw(t) -> d_knee(t) strictly below cap_ratio * L_max.
+    4. Convert d_knee(t) -> elbow angle theta_knee(t) via Law of Cosines, apply zero-phase
+       Gaussian smoothing in elbow-angle space (where human eye perceives pop/pumping),
+       then convert back -> d_filtered(t).
+    5. Blend d_knee(t) and d_filtered(t) using a smooth extension-zone activation mask
+       so sharply bent gestures stay untouched while extended pumping is completely smoothed.
+    6. Apply C2 smootherstep boundary fade-in/out ramps.
+    7. Per frame, absorb distance correction via clavicle spherical swing first (when
+       clavicle_positions provided), then assign the exact remaining distance delta to
+       the IK wrist controller.
+    """
+    n = len(shoulder_positions)
+    if n == 0:
+        raise ValueError("Cannot solve empty animation sequence.")
+    if not (len(elbow_positions) == n and len(wrist_positions) == n and len(target_positions) == n):
+        raise ValueError("Sampled joint/target position lists must have equal length.")
+    if clavicle_positions is not None and len(clavicle_positions) != n:
+        raise ValueError("clavicle_positions length must match frame count.")
+
+    # 1. Rigid rest bone lengths (immune to auto-stretch spikes if rig stretches past 100%)
+    l1_list = [vec_dist(s, e) for s, e in zip(shoulder_positions, elbow_positions)]
+    l2_list = [vec_dist(e, w) for e, w in zip(elbow_positions, wrist_positions)]
+    l1 = robust_rest_bone_length(l1_list)
+    l2 = robust_rest_bone_length(l2_list)
+    max_len = l1 + l2
+    min_len = abs(l1 - l2)
+    if max_len <= EPS:
+        raise ValueError("Arm bone length is zero; verify Shoulder/Elbow/Wrist selection.")
+
+    r_cap = clamp(params.cap_ratio, 0.55, 0.999)
+    r_knee = clamp(params.knee_ratio, 0.50, r_cap - 1e-4)
+    d_cap = r_cap * max_len
+    d_min_safe = min_len + 1e-4 * max_len
+
+    # 2. Raw distances
+    raw_distances = [vec_dist(s, t) for s, t in zip(shoulder_positions, target_positions)]
+    raw_ratios = [d / max_len for d in raw_distances]
+
+    # 3. C2 Soft-Knee compression
+    knee_distances = [
+        soft_knee_compress(d, max_len, knee_ratio=r_knee, cap_ratio=r_cap)
+        for d in raw_distances
+    ]
+
+    # 4. Zero-phase Gaussian filtering in elbow-angle space
+    if params.gaussian_sigma > 1e-5 and n > 1:
+        knee_angles = [law_of_cosines_elbow_angle(l1, l2, d) for d in knee_distances]
+        smooth_angles = gaussian_smooth_zero_phase(knee_angles, params.gaussian_sigma)
+        filtered_distances = [
+            clamp(distance_from_elbow_angle(l1, l2, ang), d_min_safe, d_cap)
+            for ang in smooth_angles
+        ]
+    else:
+        filtered_distances = list(knee_distances)
+
+    # 5. Smooth extension-zone activation weight
+    # Use a mildly smoothed ratio envelope so activation itself never chatters
+    smooth_start = clamp(params.smooth_start_ratio, 0.0, r_knee)
+    if smooth_start <= 1e-5:
+        zone_weights = [1.0] * n
+    else:
+        env_sigma = max(1.0, 0.5 * params.gaussian_sigma)
+        ratio_env = gaussian_smooth_zero_phase(raw_ratios, env_sigma)
+        # Transition smoothly from smooth_start up to r_knee
+        edge1 = max(smooth_start + 0.05, r_knee)
+        zone_weights = [
+            smoothstep(smooth_start, edge1, max(r_raw, r_e))
+            for r_raw, r_e in zip(raw_ratios, ratio_env)
+        ]
+
+    # Combine soft-knee + zone-weighted angle smoothing, still guaranteed <= d_cap
+    combined_distances = [
+        clamp(dk + wz * (df - dk), d_min_safe, d_cap)
+        for dk, df, wz in zip(knee_distances, filtered_distances, zone_weights)
+    ]
+
+    # 6. Frame-range boundary smootherstep fade-in / fade-out
+    fade_weights = compute_boundary_fade(n, params.fade_in_frames, params.fade_out_frames)
+    target_distances = [
+        d_raw + fw * (d_comb - d_raw)
+        for d_raw, d_comb, fw in zip(raw_distances, combined_distances, fade_weights)
+    ]
+
+    # 7. Per-frame clavicle compensation + residual IK wrist delta
+    use_clav = (
+        clavicle_positions is not None
+        and params.clavicle_share > 1e-6
+        and params.max_clavicle_angle_deg > 1e-6
+    )
+
+    clav_quats: List[Quat] = []
+    clav_angles: List[float] = []
+    pred_shoulders: List[Vec3] = []
+    ik_deltas: List[Vec3] = []
+    pred_targets: List[Vec3] = []
+
+    max_ik_offset = 0.0
+    max_clav_angle = 0.0
+
+    for i in range(n):
+        p_sh = shoulder_positions[i]
+        p_tg = target_positions[i]
+        d_cur = raw_distances[i]
+        d_des = target_distances[i]
+
+        if use_clav and clavicle_positions is not None:
+            q_clav, ang_deg, p_sh_new = solve_clavicle_swing(
+                clav_pos=clavicle_positions[i],
+                shoulder_pos=p_sh,
+                target_pos=p_tg,
+                current_dist=d_cur,
+                target_dist=d_des,
+                clavicle_share=params.clavicle_share,
+                max_angle_deg=params.max_clavicle_angle_deg,
+            )
+        else:
+            q_clav, ang_deg, p_sh_new = IDENTITY_QUAT, 0.0, p_sh
+
+        delta_ik = compute_ik_residual_delta(p_sh_new, p_tg, d_des)
+        p_tg_new = vec_add(p_tg, delta_ik)
+
+        clav_quats.append(q_clav)
+        clav_angles.append(ang_deg)
+        pred_shoulders.append(p_sh_new)
+        ik_deltas.append(delta_ik)
+        pred_targets.append(p_tg_new)
+
+        ik_mag = vec_len(delta_ik)
+        if ik_mag > max_ik_offset:
+            max_ik_offset = ik_mag
+        if ang_deg > max_clav_angle:
+            max_clav_angle = ang_deg
+
+    # Preview metrics incorporate layer_weight so UI stats accurately reflect chosen blend
+    lw = clamp(params.layer_weight, 0.0, 1.0)
+    if lw < 1.0 - 1e-6:
+        eval_shoulders = [
+            vec_add(s0, vec_scale(vec_sub(s1, s0), lw))
+            for s0, s1 in zip(shoulder_positions, pred_shoulders)
+        ]
+        eval_targets = [
+            vec_add(t0, vec_scale(vec_sub(t1, t0), lw))
+            for t0, t1 in zip(target_positions, pred_targets)
+        ]
+    else:
+        eval_shoulders = pred_shoulders
+        eval_targets = pred_targets
+
+    before_metrics = compute_arm_metrics(l1, l2, shoulder_positions, target_positions, knee_ratio=r_knee)
+    after_metrics = compute_arm_metrics(l1, l2, eval_shoulders, eval_targets, knee_ratio=r_knee)
+
+    return SequenceSolveResult(
+        bone_l1=l1,
+        bone_l2=l2,
+        max_arm_length=max_len,
+        raw_distances=raw_distances,
+        target_distances=target_distances,
+        clavicle_world_quats=clav_quats,
+        clavicle_angles_deg=clav_angles,
+        predicted_shoulder_positions=pred_shoulders,
+        ik_world_deltas=ik_deltas,
+        predicted_target_positions=pred_targets,
+        max_ik_offset=max_ik_offset * lw,
+        max_clavicle_angle_deg=max_clav_angle * lw,
+        before_metrics=before_metrics,
+        after_metrics=after_metrics,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sparse keyframes-only Cubic Hermite / Bezier curve fitter (pure Python)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SparseCurveFit:
+    """Result of sparse keyframe selection + least-squares Hermite tangent fitting."""
+
+    key_indices: List[int]
+    key_frames: List[int]
+    values_per_channel: List[List[float]]
+    in_angles_per_channel: List[List[float]]
+    out_angles_per_channel: List[List[float]]
+    locks_per_channel: List[List[bool]]
+    max_fit_error: float
+    total_frame_count: int
+    used_fallback: bool = False
+
+
+def _solve_tridiagonal(
+    lower: List[float],
+    diag: List[float],
+    upper: List[float],
+    rhs: List[float],
+) -> List[float]:
+    """Solve symmetric positive-definite tridiagonal system in O(n) (Thomas algorithm)."""
+    n = len(diag)
+    if n == 0:
+        return []
+    if n == 1:
+        return [rhs[0] / diag[0] if abs(diag[0]) > 1e-12 else 0.0]
+
+    c_prime = [0.0] * n
+    d_prime = [0.0] * n
+
+    denom0 = diag[0] if abs(diag[0]) > 1e-12 else 1e-12
+    c_prime[0] = upper[0] / denom0
+    d_prime[0] = rhs[0] / denom0
+
+    for i in range(1, n):
+        denom = diag[i] - lower[i] * c_prime[i - 1]
+        if abs(denom) < 1e-12:
+            denom = 1e-12
+        c_prime[i] = upper[i] / denom if i < n - 1 else 0.0
+        d_prime[i] = (rhs[i] - lower[i] * d_prime[i - 1]) / denom
+
+    x = [0.0] * n
+    x[n - 1] = d_prime[n - 1]
+    for i in range(n - 2, -1, -1):
+        x[i] = d_prime[i] - c_prime[i] * x[i + 1]
+    return x
+
+
+def _eval_hermite_segment(
+    y0: float,
+    y1: float,
+    m0: float,
+    m1: float,
+    dt: float,
+    u: float,
+) -> float:
+    """Evaluate Maya non-weighted Cubic Hermite spline segment at normalized u in [0, 1]."""
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    h10 = u3 - 2.0 * u2 + u
+    h01 = -2.0 * u3 + 3.0 * u2
+    h11 = u3 - u2
+    return h00 * y0 + h01 * y1 + dt * (h10 * m0 + h11 * m1)
+
+
+def _slope_to_maya_angle(slope_per_frame: float) -> float:
+    """Convert value-per-frame slope to Maya keyTangent angle in degrees (clamped to +/-85 deg)."""
+    return clamp(math.degrees(math.atan(slope_per_frame)), -85.0, 85.0)
+
+
+def _fit_hermite_tangents_1d(
+    dense_vals: Sequence[float],
+    key_indices: Sequence[int],
+    zero_eps: float = 1e-5,
+) -> Tuple[List[float], List[float], List[bool]]:
+    """Compute exact least-squares C1 Hermite tangents for a 1D curve on `key_indices`.
+
+    Flat-zero intervals (where every sample has |v| <= zero_eps) receive strictly 0.0
+    tangents so inactive regions stay 100% flat without spline overshoot/ringing.
+    Active runs solve a strictly positive-definite tridiagonal least-squares system.
+    """
+    m = len(key_indices)
+    if m == 0:
+        return [], [], []
+    if m == 1:
+        return [0.0], [0.0], [True]
+
+    # Identify flat-zero intervals between consecutive keys
+    is_zero_seg = [False] * (m - 1)
+    for j in range(m - 1):
+        a = key_indices[j]
+        b = key_indices[j + 1]
+        if all(abs(dense_vals[t]) <= zero_eps for t in range(a, b + 1)):
+            is_zero_seg[j] = True
+
+    in_slopes = [0.0] * m
+    out_slopes = [0.0] * m
+
+    # Estimate finite-difference reference slopes for mild regularization on 1-frame spans
+    fd_slopes = [0.0] * m
+    n_dense = len(dense_vals)
+    for j, idx in enumerate(key_indices):
+        if idx == 0:
+            fd_slopes[j] = dense_vals[min(1, n_dense - 1)] - dense_vals[0]
+        elif idx == n_dense - 1:
+            fd_slopes[j] = dense_vals[n_dense - 1] - dense_vals[max(0, n_dense - 2)]
+        else:
+            fd_slopes[j] = 0.5 * (dense_vals[idx + 1] - dense_vals[idx - 1])
+
+    # Partition into contiguous non-zero active runs of key indices [run_start .. run_end]
+    seg_idx = 0
+    while seg_idx < m - 1:
+        if is_zero_seg[seg_idx]:
+            seg_idx += 1
+            continue
+        run_start = seg_idx
+        while seg_idx < m - 1 and not is_zero_seg[seg_idx]:
+            seg_idx += 1
+        run_end = seg_idx  # inclusive key index
+        run_len = run_end - run_start + 1
+
+        lower = [0.0] * run_len
+        diag = [0.0] * run_len
+        upper = [0.0] * run_len
+        rhs = [0.0] * run_len
+
+        reg = 1e-4
+        for local_j in range(run_len):
+            gj = run_start + local_j
+            diag[local_j] = reg
+            rhs[local_j] = reg * fd_slopes[gj]
+
+        for local_j in range(run_len - 1):
+            a = key_indices[run_start + local_j]
+            b = key_indices[run_start + local_j + 1]
+            dt = float(b - a)
+            ya = dense_vals[a]
+            yb = dense_vals[b]
+            for t in range(a + 1, b):
+                u = (t - a) / dt
+                u2 = u * u
+                u3 = u2 * u
+                h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+                h10 = u3 - 2.0 * u2 + u
+                h01 = -2.0 * u3 + 3.0 * u2
+                h11 = u3 - u2
+                a_coeff = dt * h10
+                b_coeff = dt * h11
+                target = dense_vals[t] - (h00 * ya + h01 * yb)
+
+                diag[local_j] += a_coeff * a_coeff
+                diag[local_j + 1] += b_coeff * b_coeff
+                cross = a_coeff * b_coeff
+                upper[local_j] += cross
+                lower[local_j + 1] += cross
+                rhs[local_j] += a_coeff * target
+                rhs[local_j + 1] += b_coeff * target
+
+        # If a run starts/ends right at a zero-anchor adjacent to a flat-zero segment,
+        # clamp that endpoint slope softly to 0 so transition out of flat-zero is C1 smooth.
+        if run_start > 0 and is_zero_seg[run_start - 1] and abs(dense_vals[key_indices[run_start]]) <= zero_eps:
+            diag[0] = 1.0
+            upper[0] = 0.0
+            rhs[0] = 0.0
+        if run_end < m - 1 and is_zero_seg[run_end] and abs(dense_vals[key_indices[run_end]]) <= zero_eps:
+            diag[run_len - 1] = 1.0
+            lower[run_len - 1] = 0.0
+            rhs[run_len - 1] = 0.0
+
+        slopes = _solve_tridiagonal(lower, diag, upper, rhs)
+        for local_j in range(run_len):
+            gj = run_start + local_j
+            s = slopes[local_j]
+            if local_j > 0:
+                in_slopes[gj] = s
+            if local_j < run_len - 1:
+                out_slopes[gj] = s
+
+        # Set outer endpoints cleanly for smooth Maya tangent handles
+        if run_start == 0:
+            in_slopes[0] = out_slopes[0]
+        if run_end == m - 1:
+            out_slopes[m - 1] = in_slopes[m - 1]
+
+    locks = [abs(in_slopes[j] - out_slopes[j]) < 1e-4 for j in range(m)]
+    return in_slopes, out_slopes, locks
+
+
+def _evaluate_fit_errors(
+    channels: Sequence[Sequence[float]],
+    key_indices: Sequence[int],
+    in_slopes_per_ch: Sequence[Sequence[float]],
+    out_slopes_per_ch: Sequence[Sequence[float]],
+) -> Tuple[float, List[Tuple[int, float, int]]]:
+    """Compute global max L2 error and per-interval (interval_idx, max_err, worst_frame_idx)."""
+    num_ch = len(channels)
+    m = len(key_indices)
+    global_max = 0.0
+    interval_stats: List[Tuple[int, float, int]] = []
+
+    for j in range(m - 1):
+        a = key_indices[j]
+        b = key_indices[j + 1]
+        if b - a <= 1:
+            continue
+        dt = float(b - a)
+        seg_max = 0.0
+        worst_t = a + 1
+        for t in range(a + 1, b):
+            u = (t - a) / dt
+            sq_err = 0.0
+            for ch_i in range(num_ch):
+                ch = channels[ch_i]
+                pred = _eval_hermite_segment(
+                    ch[a],
+                    ch[b],
+                    out_slopes_per_ch[ch_i][j],
+                    in_slopes_per_ch[ch_i][j + 1],
+                    dt,
+                    u,
+                )
+                diff = pred - ch[t]
+                sq_err += diff * diff
+            err = math.sqrt(sq_err)
+            if err > seg_max:
+                seg_max = err
+                worst_t = t
+        if seg_max > global_max:
+            global_max = seg_max
+        interval_stats.append((j, seg_max, worst_t))
+
+    return global_max, interval_stats
+
+
+def fit_sparse_hermite_vector_curve(
+    frames: Sequence[int],
+    channels: Sequence[Sequence[float]],
+    tolerance: float = 0.08,
+    mode: str = "sparse_adaptive",
+    preferred_frames: Optional[Sequence[int]] = None,
+    prefer_existing: bool = True,
+) -> SparseCurveFit:
+    """Compress a dense multi-channel delta curve into clean synchronized sparse keyframes.
+
+    Modes:
+    - "sparse_adaptive": Adaptive Douglas-Peucker refinement + least-squares cubic Hermite
+      tangents. Inactive flat-zero regions receive zero extra keys; active zones keep the
+      minimum synchronized key set achieving L2 error <= `tolerance` (snapping to existing
+      animator keyframes when `prefer_existing=True`).
+    - "existing_keys_only": Places keys ONLY on `preferred_frames` inside `frames` (with
+      optimal least-squares Hermite tangents). Falls back to "sparse_adaptive" if fewer
+      than 2 existing keyframes exist in the range.
+    - "every_frame": Keeps every frame (for mocap / exact frame-by-frame baking).
+    """
+    n = len(frames)
+    num_ch = len(channels)
+    if n == 0 or num_ch == 0:
+        return SparseCurveFit([], [], [[] for _ in range(num_ch)], [[] for _ in range(num_ch)], [[] for _ in range(num_ch)], [[] for _ in range(num_ch)], 0.0, n)
+
+    tol = max(1e-5, float(tolerance))
+    frame_to_idx = {int(f): i for i, f in enumerate(frames)}
+    pref_indices = sorted({frame_to_idx[int(round(f))] for f in (preferred_frames or []) if int(round(f)) in frame_to_idx})
+    pref_set = set(pref_indices)
+
+    def _build_result(indices: List[int], used_fallback: bool = False) -> SparseCurveFit:
+        in_all, out_all, lock_all = [], [], []
+        for ch in channels:
+            in_s, out_s, lk = _fit_hermite_tangents_1d(ch, indices)
+            in_all.append(in_s)
+            out_all.append(out_s)
+            lock_all.append(lk)
+        max_err, _ = _evaluate_fit_errors(channels, indices, in_all, out_all)
+        return SparseCurveFit(
+            key_indices=list(indices),
+            key_frames=[int(frames[i]) for i in indices],
+            values_per_channel=[[float(ch[i]) for i in indices] for ch in channels],
+            in_angles_per_channel=[[_slope_to_maya_angle(s) for s in in_s] for in_s in in_all],
+            out_angles_per_channel=[[_slope_to_maya_angle(s) for s in out_s] for out_s in out_all],
+            locks_per_channel=lock_all,
+            max_fit_error=max_err,
+            total_frame_count=n,
+            used_fallback=used_fallback,
+        )
+
+    if n == 1:
+        return _build_result([0])
+
+    if mode == "every_frame":
+        return _build_result(list(range(n)))
+
+    if mode == "existing_keys_only":
+        if len(pref_indices) >= 2:
+            return _build_result(pref_indices, used_fallback=False)
+        # Fallback if target controller has no existing keyframes (e.g. static pinned hand)
+        mode = "sparse_adaptive"
+        used_fallback = True
+    else:
+        used_fallback = False
+
+    # --- Sparse Adaptive Mode ---
+    mags = [
+        math.sqrt(sum(channels[c][i] * channels[c][i] for c in range(num_ch)))
+        for i in range(n)
+    ]
+    if max(mags) <= 1e-6:
+        return _build_result([0, n - 1], used_fallback=used_fallback)
+
+    # Identify active segments (mag > 1e-5) and seed exact zero-boundary anchors + peak
+    active = [m > 1e-5 for m in mags]
+    seed_set = {0, n - 1}
+    protected_anchors = {0, n - 1}
+
+    i = 0
+    while i < n:
+        if not active[i]:
+            i += 1
+            continue
+        seg_start = i
+        while i < n and active[i]:
+            i += 1
+        seg_end = i - 1
+        # Zero anchors immediately flanking the active segment keep inactive spans dead-flat
+        left_anchor = max(0, seg_start - 1)
+        right_anchor = min(n - 1, seg_end + 1)
+        seed_set.add(left_anchor)
+        seed_set.add(right_anchor)
+        protected_anchors.add(left_anchor)
+        protected_anchors.add(right_anchor)
+        # Seed the segment's peak magnitude frame
+        peak_idx = max(range(seg_start, seg_end + 1), key=lambda k: mags[k])
+        seed_set.add(peak_idx)
+
+    key_indices = sorted(seed_set)
+
+    # Adaptive refinement: split only intervals exceeding L2 tolerance
+    for _ in range(n):
+        in_all, out_all = [], []
+        for ch in channels:
+            in_s, out_s, _ = _fit_hermite_tangents_1d(ch, key_indices)
+            in_all.append(in_s)
+            out_all.append(out_s)
+
+        _, interval_stats = _evaluate_fit_errors(channels, key_indices, in_all, out_all)
+        new_pts = []
+        for seg_j, seg_err, worst_t in interval_stats:
+            if seg_err <= tol:
+                continue
+            a = key_indices[seg_j]
+            b = key_indices[seg_j + 1]
+            chosen = worst_t
+            if prefer_existing and pref_set:
+                # Snap onto an existing animator keyframe within +/-2 frames if it captures >=70% of error
+                best_pref = None
+                best_pref_err = -1.0
+                dt = float(b - a)
+                for cand in range(max(a + 1, worst_t - 2), min(b, worst_t + 3)):
+                    if cand not in pref_set:
+                        continue
+                    u = (cand - a) / dt
+                    sq_e = 0.0
+                    for ch_i in range(num_ch):
+                        ch = channels[ch_i]
+                        pred = _eval_hermite_segment(
+                            ch[a], ch[b], out_all[ch_i][seg_j], in_all[ch_i][seg_j + 1], dt, u
+                        )
+                        d = pred - ch[cand]
+                        sq_e += d * d
+                    e_cand = math.sqrt(sq_e)
+                    if e_cand >= 0.70 * seg_err and e_cand > best_pref_err:
+                        best_pref_err = e_cand
+                        best_pref = cand
+                if best_pref is not None:
+                    chosen = best_pref
+            new_pts.append(chosen)
+
+        if not new_pts:
+            break
+        key_indices = sorted(set(key_indices) | set(new_pts))
+
+    # Redundancy prune pass: drop non-anchor interior keys whose removal stays within 0.95 * tol
+    if len(key_indices) > 3:
+        pruned = list(key_indices)
+        idx_pos = 1
+        while idx_pos < len(pruned) - 1:
+            k_cand = pruned[idx_pos]
+            if k_cand in protected_anchors:
+                idx_pos += 1
+                continue
+            trial = pruned[:idx_pos] + pruned[idx_pos + 1:]
+            in_t, out_t = [], []
+            for ch in channels:
+                in_s, out_s, _ = _fit_hermite_tangents_1d(ch, trial)
+                in_t.append(in_s)
+                out_t.append(out_s)
+            trial_err, _ = _evaluate_fit_errors(channels, trial, in_t, out_t)
+            if trial_err <= tol * 0.95:
+                pruned = trial
+            else:
+                idx_pos += 1
+        key_indices = pruned
+
+    return _build_result(key_indices, used_fallback=used_fallback)
+
+
+# ---------------------------------------------------------------------------
+# Pure Stretch Up / Stretch Low Soft-IK Cushion Solver (Zero IK T/R/S edits!)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class StretchSmoothParams:
+    """3 intuitive animator controls for Stretch Up / Stretch Low Soft-IK smoothing."""
+
+    cushion_strength: float = 55.0      # 0..100%: softness entering/leaving straight elbow
+    smooth_strength: float = 50.0       # 0..100%: anti-pumping zero-phase smoothing
+    max_stretch_pct: float = 3.0        # 0.5..15%: max allowed micro-stretch percentage
+    fade_in_frames: int = 0             # boundary smootherstep fade-in frames
+    fade_out_frames: int = 0            # boundary smootherstep fade-out frames
+    layer_weight: float = 1.0           # Additive AnimLayer overall blend [0, 1]
+    key_mode: str = "sparse_adaptive"   # "sparse_adaptive" | "existing_keys_only" | "every_frame"
+    sparse_tol_pct: float = 0.12        # sparse Hermite fit tolerance (% of rest bone length)
+    prefer_existing_keys: bool = True   # snap sparse keys to existing keyframes when close
+
+
+@dataclass
+class StretchSolveResult:
+    """Output of the pure-math Stretch Up / Stretch Low Soft-IK solver."""
+
+    rest_l1: float
+    rest_l2: float
+    rest_arm_length: float
+    delta_l1_cm: List[float]
+    delta_l2_cm: List[float]
+    applied_stretch_pct: List[float]
+    max_stretch_applied_pct: float
+    before_angles_deg: List[float]
+    after_angles_deg: List[float]
+    before_max_angle_deg: float
+    after_max_angle_deg: float
+    before_straight_count: int
+    after_straight_count: int
+    straight_frame_indices: List[int]
+    before_max_vel_deg: float
+    after_max_vel_deg: float
+    before_max_pop_deg: float
+    after_max_pop_deg: float
+    before_rms_pop_deg: float
+    after_rms_pop_deg: float
+
+
+def format_frame_ranges(frames: Sequence[int], max_groups: int = 6) -> str:
+    """Format a sorted frame list cleanly as compact ranges like '60~64, 99~115'."""
+    if not frames:
+        return "无"
+    ordered = sorted(set(int(f) for f in frames))
+    groups: List[str] = []
+    start = prev = ordered[0]
+    for f in ordered[1:]:
+        if f == prev + 1:
+            prev = f
+        else:
+            groups.append(f"{start}" if start == prev else f"{start}~{prev}")
+            start = prev = f
+    groups.append(f"{start}" if start == prev else f"{start}~{prev}")
+    if len(groups) > max_groups:
+        return ", ".join(groups[:max_groups]) + f" 等共 {len(ordered)} 帧"
+    return ", ".join(groups)
+
+
+def _angle_dynamics(angles_deg: Sequence[float]) -> Tuple[float, float, float]:
+    """Return (max_velocity_deg, max_accel_pop_deg, rms_accel_deg)."""
+    n = len(angles_deg)
+    if n < 2:
+        return 0.0, 0.0, 0.0
+    vels = [abs(angles_deg[i + 1] - angles_deg[i]) for i in range(n - 1)]
+    accs = [
+        abs(angles_deg[i + 1] - 2.0 * angles_deg[i] + angles_deg[i - 1])
+        for i in range(1, n - 1)
+    ]
+    max_vel = max(vels) if vels else 0.0
+    max_acc = max(accs) if accs else 0.0
+    rms_acc = math.sqrt(sum(a * a for a in accs) / len(accs)) if accs else 0.0
+    return max_vel, max_acc, rms_acc
+
+
+def solve_stretch_cushion_sequence(
+    shoulder_positions: Sequence[Vec3],
+    elbow_positions: Sequence[Vec3],
+    wrist_positions: Sequence[Vec3],
+    target_positions: Sequence[Vec3],
+    params: StretchSmoothParams,
+) -> StretchSolveResult:
+    """Solve proportional Stretch Up / Stretch Low deltas to eliminate IK elbow pop & pumping.
+
+    Never alters shoulder or IK wrist positions: keeps hand 100% locked in place while
+    adding an invisible, C-infinity soft-capped micro-stretch cushion in the near-straight
+    transition zone so entering/exiting straightness is silky-smooth with zero snap.
+    """
+    n = len(shoulder_positions)
+    if n == 0:
+        raise ValueError("采样帧序列为空。")
+    if not (len(elbow_positions) == n and len(wrist_positions) == n and len(target_positions) == n):
+        raise ValueError("采样骨骼与控制器坐标数量不一致。")
+
+    l1_list = [vec_dist(s, e) for s, e in zip(shoulder_positions, elbow_positions)]
+    l2_list = [vec_dist(e, w) for e, w in zip(elbow_positions, wrist_positions)]
+    rest_l1 = robust_rest_bone_length(l1_list)
+    rest_l2 = robust_rest_bone_length(l2_list)
+    rest_arm = rest_l1 + rest_l2
+    if rest_arm <= EPS:
+        raise ValueError("测得手臂骨长为 0，请检查肩/肘/腕骨骼选择。")
+
+    # Map intuitive 0..100% controls to micro-stretch Soft-IK parameters.
+    # Calibrated specifically for invisible 1%~5% micro-stretch:
+    # - 164 deg elbow ~= ratio 0.990 (needs only ~1.0% stretch at 180 deg!)
+    # - 158 deg elbow ~= ratio 0.982 (needs only ~1.8% stretch at 180 deg!)
+    c_norm = clamp(params.cushion_strength / 100.0, 0.0, 1.0)
+    s_norm = clamp(params.smooth_strength / 100.0, 0.0, 1.0)
+    max_frac = clamp(params.max_stretch_pct / 100.0, 0.001, 0.25)
+
+    r_knee = 0.982 - 0.042 * c_norm   # 0% -> 0.982, 55% -> 0.959, 100% -> 0.940
+    r_cap = 0.9985 - 0.0165 * c_norm  # 0% -> 0.9985 (~176 deg), 55% -> 0.9894 (~163 deg), 100% -> 0.982 (~158 deg)
+    sigma = 4.5 * s_norm              # 0% -> 0.0,   50% -> 2.25f, 100% -> 4.5f
+
+    l_sums: List[float] = []
+    alphas: List[float] = []
+    dists: List[float] = []
+    raw_ratios: List[float] = []
+    before_angles: List[float] = []
+
+    for i in range(n):
+        l1 = max(EPS, l1_list[i])
+        l2 = max(EPS, l2_list[i])
+        lsum = l1 + l2
+        d = vec_dist(shoulder_positions[i], target_positions[i])
+        l_sums.append(lsum)
+        alphas.append(l1 / lsum)
+        dists.append(d)
+        raw_ratios.append(d / lsum)
+        before_angles.append(math.degrees(law_of_cosines_elbow_angle(l1, l2, d)))
+
+    # 1. C2 Soft-Knee cushion ratio (strictly untouched below r_knee; zero waste on bent frames)
+    if c_norm <= 1e-4:
+        knee_ratios = [min(r, 0.999) for r in raw_ratios]
+    else:
+        knee_ratios = [
+            soft_knee_compress(r, 1.0, knee_ratio=r_knee, cap_ratio=r_cap)
+            for r in raw_ratios
+        ]
+
+    # 2. Zero-phase anti-pumping smoothing in elbow-angle space (wide gentle transition, zero cliff!)
+    if sigma > 1e-5 and n > 1:
+        knee_angles_rad = [
+            law_of_cosines_elbow_angle(a, 1.0 - a, r)
+            for a, r in zip(alphas, knee_ratios)
+        ]
+        smooth_angles_rad = gaussian_smooth_zero_phase(knee_angles_rad, sigma)
+
+        # Only pull extended peaks smoothly toward smooth_angles (never squash valleys),
+        # using a wide C2 smootherstep ramp over [125 deg .. 155 deg] so entry never kinks.
+        desired_ratios = []
+        for a, r_k, ang_k, ang_s in zip(alphas, knee_ratios, knee_angles_rad, smooth_angles_rad):
+            ang_k_deg = math.degrees(ang_k)
+            w_ext = smootherstep(125.0, 155.0, ang_k_deg)
+            # Softly cap how much anti-pump can pull down below ang_k (max ~8 deg) so
+            # we preserve the micro-stretch budget for actual 180 deg peaks!
+            excess = max(0.0, ang_k - ang_s)
+            max_pull = math.radians(8.0) * s_norm
+            pull = max_pull * math.tanh(excess / max(1e-5, max_pull)) if max_pull > 1e-5 else 0.0
+            ang_des = ang_k - w_ext * pull
+            r_des = clamp(
+                distance_from_elbow_angle(a, 1.0 - a, ang_des),
+                abs(2.0 * a - 1.0) + 1e-4,
+                r_cap,
+            )
+            desired_ratios.append(r_des)
+    else:
+        desired_ratios = list(knee_ratios)
+
+    # 3. Exact non-negative micro-stretch fraction -> fade -> C2 soft upper cap
+    raw_fracs = [
+        max(0.0, (r_raw / max(0.1, r_des)) - 1.0)
+        for r_raw, r_des in zip(raw_ratios, desired_ratios)
+    ]
+    fade_weights = compute_boundary_fade(n, params.fade_in_frames, params.fade_out_frames)
+    cap_knee = 0.80 * max_frac
+    cap_headroom = max(1e-6, max_frac - cap_knee)
+
+    final_fracs: List[float] = []
+    for frac, fw in zip(raw_fracs, fade_weights):
+        val = frac * fw
+        if val <= 1e-6:
+            final_fracs.append(0.0)
+        elif val <= cap_knee:
+            final_fracs.append(val)
+        else:
+            final_fracs.append(cap_knee + cap_headroom * math.tanh((val - cap_knee) / cap_headroom))
+
+    delta_l1_cm = [l1_list[i] * final_fracs[i] for i in range(n)]
+    delta_l2_cm = [l2_list[i] * final_fracs[i] for i in range(n)]
+
+    lw = clamp(params.layer_weight, 0.0, 1.0)
+    after_angles: List[float] = []
+    for i in range(n):
+        l1_new = l1_list[i] + lw * delta_l1_cm[i]
+        l2_new = l2_list[i] + lw * delta_l2_cm[i]
+        after_angles.append(math.degrees(law_of_cosines_elbow_angle(l1_new, l2_new, dists[i])))
+
+    straight_thresh = 172.0
+    straight_indices = [i for i, ang in enumerate(before_angles) if ang >= straight_thresh]
+    after_straight_count = sum(1 for ang in after_angles if ang >= straight_thresh)
+
+    b_vel, b_pop, b_rms = _angle_dynamics(before_angles)
+    a_vel, a_pop, a_rms = _angle_dynamics(after_angles)
+
+    applied_pct = [100.0 * f * lw for f in final_fracs]
+
+    return StretchSolveResult(
+        rest_l1=rest_l1,
+        rest_l2=rest_l2,
+        rest_arm_length=rest_arm,
+        delta_l1_cm=delta_l1_cm,
+        delta_l2_cm=delta_l2_cm,
+        applied_stretch_pct=applied_pct,
+        max_stretch_applied_pct=max(applied_pct) if applied_pct else 0.0,
+        before_angles_deg=before_angles,
+        after_angles_deg=after_angles,
+        before_max_angle_deg=max(before_angles) if before_angles else 0.0,
+        after_max_angle_deg=max(after_angles) if after_angles else 0.0,
+        before_straight_count=len(straight_indices),
+        after_straight_count=after_straight_count,
+        straight_frame_indices=straight_indices,
+        before_max_vel_deg=b_vel,
+        after_max_vel_deg=a_vel,
+        before_max_pop_deg=b_pop,
+        after_max_pop_deg=a_pop,
+        before_rms_pop_deg=b_rms,
+        after_rms_pop_deg=a_rms,
+    )
