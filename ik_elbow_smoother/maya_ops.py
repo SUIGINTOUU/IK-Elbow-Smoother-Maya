@@ -79,6 +79,7 @@ class StretchRigTarget:
     ik_ctrl: str
     stretch_up_attr: str
     stretch_low_attr: str
+    clavicle_ctrl: Optional[str] = None
 
 
 @dataclass
@@ -98,6 +99,9 @@ class StretchApplySummary:
     written_key_count: int = 0
     fit_error_units: float = 0.0
     used_fallback: bool = False
+    keyed_clavicle_attrs: List[str] = field(default_factory=list)
+    clavicle_key_count: int = 0
+    used_fallback_clavicle: bool = False
 
 
 def list_writable_custom_numeric_attrs(node: str) -> List[str]:
@@ -1324,6 +1328,7 @@ def _write_fitted_delta_curves(
     tolerance: float = 0.08,
     preferred_frames: Optional[Sequence[int]] = None,
     prefer_existing: bool = True,
+    lock_boundaries: bool = True,
 ) -> Tuple[List[str], Optional[math_utils.SparseCurveFit]]:
     """Add `attrs` to `layer_name` and write sparse-fitted (or dense) delta curves cleanly.
 
@@ -1349,6 +1354,7 @@ def _write_fitted_delta_curves(
         mode=key_mode,
         preferred_frames=preferred_frames,
         prefer_existing=prefer_existing,
+        lock_boundaries=lock_boundaries,
     )
     if not fit.key_frames:
         return [], fit
@@ -1465,11 +1471,14 @@ def apply_elbow_smoothing(
     end_frame: int,
     params: math_utils.SmoothParams,
     layer_name: str = DEFAULT_LAYER_NAME,
+    clear_stretch_attrs: Optional[Sequence[str]] = None,
 ) -> ApplySummary:
     """Solve & apply IK elbow smoothing non-destructively to an Additive AnimLayer.
 
     - Samples clean baseline (excluding `layer_name` if it already exists).
     - Runs pure-math solver (Soft-Knee + Zero-Phase Gaussian + Clavicle Swing + IK Residual).
+    - Honors `params.write_clavicle` and `params.write_ik_translate` independently so
+      clavicle-only, IK-only, and combined modes work cleanly on the same layer.
     - Converts world deltas to exact local space (row-vector API 2.0) honoring
       offsetParentMatrix, jointOrient, rotateOrder, negative-scale mirrors, and locked axes.
     - Writes keys in one atomic Ctrl+Z Undo chunk.
@@ -1495,7 +1504,8 @@ def apply_elbow_smoothing(
 
     n = len(sampled.frames)
     has_clav = bool(
-        nodes.clavicle_ctrl
+        params.write_clavicle
+        and nodes.clavicle_ctrl
         and sampled.clavicle_positions is not None
         and sampled.clavicle_world_mats is not None
         and sampled.clavicle_base_eulers_deg is not None
@@ -1560,27 +1570,30 @@ def apply_elbow_smoothing(
                 v_rot = v0 * achieved_r_dw
                 p_sh_after = (p_c[0] + float(v_rot.x), p_c[1] + float(v_rot.y), p_c[2] + float(v_rot.z))
 
-        # Exact residual IK world translation delta
-        if use_clav_write and all(clav_mask):
-            delta_ik_world = solve_res.ik_world_deltas[i]
-        else:
-            delta_ik_world = math_utils.compute_ik_residual_delta(
-                p_sh_after,
-                sampled.target_positions[i],
-                solve_res.target_distances[i],
+        if params.write_ik_translate:
+            if use_clav_write and all(clav_mask):
+                delta_ik_world = solve_res.ik_world_deltas[i]
+            else:
+                delta_ik_world = math_utils.compute_ik_residual_delta(
+                    p_sh_after,
+                    sampled.target_positions[i],
+                    solve_res.target_distances[i],
+                )
+            lx, ly, lz = world_delta_to_local_translate(
+                delta_ik_world,
+                sampled.ik_ctrl_parent_mats[i],
             )
-
-        lx, ly, lz = world_delta_to_local_translate(
-            delta_ik_world,
-            sampled.ik_ctrl_parent_mats[i],
-        )
-        ik_tx.append(lx)
-        ik_ty.append(ly)
-        ik_tz.append(lz)
+            ik_tx.append(lx)
+            ik_ty.append(ly)
+            ik_tz.append(lz)
 
     # Collect animator's existing keyframe timestamps BEFORE modifying target layer
-    ik_existing_keys = collect_existing_key_frames(
-        nodes.ik_ctrl, _TRANSLATE_ATTRS, sampled.frames[0], sampled.frames[-1], exclude_layer=layer_name
+    ik_existing_keys = (
+        collect_existing_key_frames(
+            nodes.ik_ctrl, _TRANSLATE_ATTRS, sampled.frames[0], sampled.frames[-1], exclude_layer=layer_name
+        )
+        if params.write_ik_translate
+        else []
     )
     clav_existing_keys = (
         collect_existing_key_frames(
@@ -1598,21 +1611,31 @@ def apply_elbow_smoothing(
     with undo_chunk("IK_Elbow_Smoother_Apply"):
         target_layer = _ensure_additive_layer(layer_name)
 
-        keyed_ik, ik_fit = _write_fitted_delta_curves(
-            layer_name=target_layer,
-            node=nodes.ik_ctrl,
-            attrs=_TRANSLATE_ATTRS,
-            frames=sampled.frames,
-            dense_values_per_attr={
-                "translateX": ik_tx,
-                "translateY": ik_ty,
-                "translateZ": ik_tz,
-            },
-            key_mode=params.key_mode,
-            tolerance=params.sparse_pos_tol,
-            preferred_frames=ik_existing_keys,
-            prefer_existing=params.prefer_existing_keys,
-        )
+        # Clear stale stretch curves from previous Stretch-mode runs on this same layer
+        if clear_stretch_attrs:
+            _zero_node_layer_curves(target_layer, nodes.ik_ctrl, clear_stretch_attrs)
+
+        keyed_ik: List[str] = []
+        if params.write_ik_translate:
+            keyed_ik, ik_fit = _write_fitted_delta_curves(
+                layer_name=target_layer,
+                node=nodes.ik_ctrl,
+                attrs=_TRANSLATE_ATTRS,
+                frames=sampled.frames,
+                dense_values_per_attr={
+                    "translateX": ik_tx,
+                    "translateY": ik_ty,
+                    "translateZ": ik_tz,
+                },
+                key_mode=params.key_mode,
+                tolerance=params.sparse_pos_tol,
+                preferred_frames=ik_existing_keys,
+                prefer_existing=params.prefer_existing_keys,
+                lock_boundaries=params.lock_boundary_frames,
+            )
+        else:
+            # Pure clavicle-rotation mode: zero any stale IK translate curves on this layer
+            _zero_node_layer_curves(target_layer, nodes.ik_ctrl, _TRANSLATE_ATTRS)
 
         keyed_clav: List[str] = []
         if use_clav_write and nodes.clavicle_ctrl:
@@ -1630,9 +1653,10 @@ def apply_elbow_smoothing(
                 tolerance=params.sparse_rot_tol,
                 preferred_frames=clav_existing_keys,
                 prefer_existing=params.prefer_existing_keys,
+                lock_boundaries=params.lock_boundary_frames,
             )
         elif nodes.clavicle_ctrl:
-            # If clavicle share was set to 0 on re-apply, clear old clavicle curves & reset input to 0
+            # If clavicle share was set to 0 or disabled on re-apply, clear old clavicle curves
             _zero_node_layer_curves(target_layer, nodes.clavicle_ctrl, _ROTATE_ATTRS)
 
         cmds.setAttr(f"{target_layer}.weight", math_utils.clamp(params.layer_weight, 0.0, 1.0))
@@ -1706,7 +1730,7 @@ def validate_stretch_target(target: StretchRigTarget) -> None:
             elbow=target.elbow,
             wrist=target.wrist,
             ik_ctrl=target.ik_ctrl,
-            clavicle_ctrl=None,
+            clavicle_ctrl=target.clavicle_ctrl,
         )
     )
     if not target.stretch_up_attr or not target.stretch_low_attr:
@@ -1793,14 +1817,14 @@ def analyze_stretch_smoothing(
     params: math_utils.StretchSmoothParams,
     layer_name: str = DEFAULT_LAYER_NAME,
 ) -> Tuple[math_utils.StretchSolveResult, List[int]]:
-    """Read-only diagnostic analysis for Stretch Up / Stretch Low mode (zero Undo pollution)."""
+    """Read-only diagnostic analysis for Stretch / Clavicle+Stretch modes (zero Undo pollution)."""
     validate_stretch_target(target)
     arm_nodes = ArmRigNodes(
         shoulder=target.shoulder,
         elbow=target.elbow,
         wrist=target.wrist,
         ik_ctrl=target.ik_ctrl,
-        clavicle_ctrl=None,
+        clavicle_ctrl=target.clavicle_ctrl,
     )
     sampled = sample_arm_animation(
         nodes=arm_nodes,
@@ -1815,6 +1839,7 @@ def analyze_stretch_smoothing(
         wrist_positions=sampled.wrist_positions,
         target_positions=sampled.target_positions,
         params=params,
+        clavicle_positions=sampled.clavicle_positions,
     )
     return res, sampled.frames
 
@@ -1825,15 +1850,18 @@ def apply_stretch_smoothing(
     end_frame: int,
     params: math_utils.StretchSmoothParams,
     layer_name: str = DEFAULT_LAYER_NAME,
+    clear_clavicle_ctrl: Optional[str] = None,
 ) -> StretchApplySummary:
-    """Apply Soft-IK elbow smoothing strictly via `stretch_up` & `stretch_low` on an Additive Layer.
+    """Apply Soft-IK elbow smoothing via `stretch_up`/`stretch_low` (and optional clavicle rotation).
 
     Guarantees:
     - ZERO edits to `ik_ctrl` translate / rotate / scale.
-    - ZERO edits to any skeleton joint or clavicle.
+    - ZERO edits to any skeleton joint.
     - Auto-calibrates rig stretch units empirically (works on cm, multiplier, or % rigs).
-    - Writes clean synchronized sparse Hermite keyframes (never full-frame unless requested).
-    - Atomic single-step Ctrl+Z undo protection.
+    - When `target.clavicle_ctrl` is set and `params.clavicle_share > 0`, rotates clavicle
+      first and assigns only the leftover deficit to `stretch_up`/`stretch_low` (recomputing
+      residual stretch if any clavicle rotation axis is locked).
+    - Writes clean synchronized sparse Hermite keyframes with single-step Ctrl+Z undo.
     """
     validate_stretch_target(target)
     arm_nodes = ArmRigNodes(
@@ -1841,7 +1869,7 @@ def apply_stretch_smoothing(
         elbow=target.elbow,
         wrist=target.wrist,
         ik_ctrl=target.ik_ctrl,
-        clavicle_ctrl=None,
+        clavicle_ctrl=target.clavicle_ctrl,
     )
 
     # 1. Clean baseline sample (excluding target layer, zero Undo trace)
@@ -1859,17 +1887,100 @@ def apply_stretch_smoothing(
     safe_gain_up = gain_up if abs(gain_up) > 1e-5 else 1.0
     safe_gain_low = gain_low if abs(gain_low) > 1e-5 else 1.0
 
-    # 3. Pure-math Soft-IK cushion & anti-pumping solve
+    # 3. Pure-math Soft-IK cushion (+ optional clavicle spherical swing)
     solve_res = math_utils.solve_stretch_cushion_sequence(
         shoulder_positions=sampled.shoulder_positions,
         elbow_positions=sampled.elbow_positions,
         wrist_positions=sampled.wrist_positions,
         target_positions=sampled.target_positions,
         params=params,
+        clavicle_positions=sampled.clavicle_positions,
     )
 
-    delta_up_vals = [dl1 / safe_gain_up for dl1 in solve_res.delta_l1_cm]
-    delta_low_vals = [dl2 / safe_gain_low for dl2 in solve_res.delta_l2_cm]
+    n = len(sampled.frames)
+    has_clav = bool(
+        target.clavicle_ctrl
+        and sampled.clavicle_positions is not None
+        and sampled.clavicle_world_mats is not None
+        and sampled.clavicle_base_eulers_deg is not None
+        and sampled.clavicle_scales is not None
+        and sampled.clavicle_rotate_axes_deg is not None
+        and params.clavicle_share > 1e-6
+        and params.max_clavicle_angle_deg > 1e-6
+    )
+    clav_unlocked_attrs = (
+        get_writable_attrs(target.clavicle_ctrl, _ROTATE_ATTRS)
+        if has_clav and target.clavicle_ctrl
+        else []
+    )
+    clav_mask = (
+        "rotateX" in clav_unlocked_attrs,
+        "rotateY" in clav_unlocked_attrs,
+        "rotateZ" in clav_unlocked_attrs,
+    )
+    use_clav_write = has_clav and any(clav_mask)
+
+    clav_rx: List[float] = []
+    clav_ry: List[float] = []
+    clav_rz: List[float] = []
+    delta_l1_cm = list(solve_res.delta_l1_cm)
+    delta_l2_cm = list(solve_res.delta_l2_cm)
+
+    if use_clav_write:
+        prev_clav_delta: Optional[Tuple[float, float, float]] = None
+        max_frac = math_utils.clamp(params.max_stretch_pct / 100.0, 0.001, 0.25)
+        cap_knee = 0.80 * max_frac
+        cap_headroom = max(1e-6, max_frac - cap_knee)
+
+        for i in range(n):
+            assert sampled.clavicle_positions is not None
+            assert sampled.clavicle_world_mats is not None
+            assert sampled.clavicle_base_eulers_deg is not None
+            assert sampled.clavicle_scales is not None
+            assert sampled.clavicle_rotate_axes_deg is not None
+
+            delta_deg, achieved_r_dw = world_quat_to_local_euler_delta(
+                q_world_xyzw=solve_res.clavicle_world_quats[i],
+                node_world_mat=sampled.clavicle_world_mats[i],
+                base_euler_deg=sampled.clavicle_base_eulers_deg[i],
+                rotate_order=sampled.clavicle_rotate_order,
+                local_scale=sampled.clavicle_scales[i],
+                rotate_axis_deg=sampled.clavicle_rotate_axes_deg[i],
+                unlocked_mask=clav_mask,
+                prev_delta_deg=prev_clav_delta,
+            )
+            prev_clav_delta = delta_deg
+            clav_rx.append(delta_deg[0])
+            clav_ry.append(delta_deg[1])
+            clav_rz.append(delta_deg[2])
+
+            # If any clavicle axis is locked, recompute exact residual micro-stretch
+            # against the actually achieved shoulder position.
+            if not all(clav_mask):
+                p_c = sampled.clavicle_positions[i]
+                v0 = om2.MVector(
+                    sampled.shoulder_positions[i][0] - p_c[0],
+                    sampled.shoulder_positions[i][1] - p_c[1],
+                    sampled.shoulder_positions[i][2] - p_c[2],
+                )
+                v_rot = v0 * achieved_r_dw
+                p_sh_ach = (p_c[0] + float(v_rot.x), p_c[1] + float(v_rot.y), p_c[2] + float(v_rot.z))
+                l1_i = math_utils.vec_dist(sampled.shoulder_positions[i], sampled.elbow_positions[i])
+                l2_i = math_utils.vec_dist(sampled.elbow_positions[i], sampled.wrist_positions[i])
+                d_ach = math_utils.vec_dist(p_sh_ach, sampled.target_positions[i])
+                d_tgt = solve_res.desired_distances_faded[i]
+                raw_frac = max(0.0, (d_ach / max(1e-5, d_tgt)) - 1.0)
+                if raw_frac <= 1e-6:
+                    frac = 0.0
+                elif raw_frac <= cap_knee:
+                    frac = raw_frac
+                else:
+                    frac = cap_knee + cap_headroom * math.tanh((raw_frac - cap_knee) / cap_headroom)
+                delta_l1_cm[i] = l1_i * frac
+                delta_l2_cm[i] = l2_i * frac
+
+    delta_up_vals = [dl1 / safe_gain_up for dl1 in delta_l1_cm]
+    delta_low_vals = [dl2 / safe_gain_low for dl2 in delta_l2_cm]
 
     # Convert percentage tolerance into attribute units via average sensitivity
     avg_rest_bone = 0.5 * solve_res.rest_arm_length
@@ -1884,11 +1995,50 @@ def apply_stretch_smoothing(
         sampled.frames[-1],
         exclude_layer=layer_name,
     )
+    clav_existing_keys = (
+        collect_existing_key_frames(
+            target.clavicle_ctrl,
+            _ROTATE_ATTRS,
+            sampled.frames[0],
+            sampled.frames[-1],
+            exclude_layer=layer_name,
+        )
+        if use_clav_write and target.clavicle_ctrl
+        else []
+    )
 
-    # 4. Atomic Undo-protected write strictly to [stretch_up_attr, stretch_low_attr] ONLY!
+    # 4. Atomic Undo-protected write (NEVER touches ik_ctrl translate/rotate/scale!)
     orig_time = cmds.currentTime(q=True)
+    clav_fit: Optional[math_utils.SparseCurveFit] = None
+    keyed_clav: List[str] = []
+
     with undo_chunk("IK_Elbow_Smoother_StretchApply"):
         target_layer = _ensure_additive_layer(layer_name)
+        # Clear stale IK translate curves if switching mode on same layer
+        _zero_node_layer_curves(target_layer, target.ik_ctrl, _TRANSLATE_ATTRS)
+
+        if use_clav_write and target.clavicle_ctrl:
+            keyed_clav, clav_fit = _write_fitted_delta_curves(
+                layer_name=target_layer,
+                node=target.clavicle_ctrl,
+                attrs=_ROTATE_ATTRS,
+                frames=sampled.frames,
+                dense_values_per_attr={
+                    "rotateX": clav_rx,
+                    "rotateY": clav_ry,
+                    "rotateZ": clav_rz,
+                },
+                key_mode=params.key_mode,
+                tolerance=params.sparse_rot_tol,
+                preferred_frames=clav_existing_keys,
+                prefer_existing=params.prefer_existing_keys,
+                lock_boundaries=params.lock_boundary_frames,
+            )
+        elif clear_clavicle_ctrl and cmds.objExists(clear_clavicle_ctrl):
+            _zero_node_layer_curves(target_layer, clear_clavicle_ctrl, _ROTATE_ATTRS)
+        elif target.clavicle_ctrl and cmds.objExists(target.clavicle_ctrl):
+            _zero_node_layer_curves(target_layer, target.clavicle_ctrl, _ROTATE_ATTRS)
+
         _written, fit = _write_fitted_delta_curves(
             layer_name=target_layer,
             node=target.ik_ctrl,
@@ -1902,6 +2052,7 @@ def apply_stretch_smoothing(
             tolerance=attr_tol,
             preferred_frames=existing_keys,
             prefer_existing=params.prefer_existing_keys,
+            lock_boundaries=params.lock_boundary_frames,
         )
         cmds.setAttr(f"{target_layer}.weight", math_utils.clamp(params.layer_weight, 0.0, 1.0))
         cmds.currentTime(orig_time, edit=True)
@@ -1916,8 +2067,11 @@ def apply_stretch_smoothing(
         gain_up_cm_per_unit=safe_gain_up,
         gain_low_cm_per_unit=safe_gain_low,
         key_mode=params.key_mode,
-        total_frames=len(sampled.frames),
+        total_frames=n,
         written_key_count=len(fit.key_frames) if fit else 0,
         fit_error_units=fit.max_fit_error if fit else 0.0,
         used_fallback=bool(fit.used_fallback) if fit else False,
+        keyed_clavicle_attrs=keyed_clav,
+        clavicle_key_count=len(clav_fit.key_frames) if clav_fit else 0,
+        used_fallback_clavicle=bool(clav_fit.used_fallback) if clav_fit else False,
     )

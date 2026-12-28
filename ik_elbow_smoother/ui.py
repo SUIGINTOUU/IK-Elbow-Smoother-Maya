@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Simplified animator-friendly PySide6 / PySide2 panel for IK Elbow Smoother.
+"""Native Maya-styled PySide6 / PySide2 panel for IK Elbow Smoother.
 
-Core workflow (game-animation safe):
-- Zero edits to IK controller Translate / Rotate / Scale.
-- Zero edits to skeleton joints.
-- Modifies ONLY `stretch_up` & `stretch_low` (or any chosen upper/lower stretch
-  attributes) inside an independent Additive AnimLayer with sparse Bezier keys.
+- Inherits Maya's native Qt palette and widget theme directly (zero custom
+  colors or oversized banners) so it feels like a built-in Maya tool window.
+- Supports 4 solving modes:
+  1. stretch_only     : Adjust Stretch Up / Stretch Low only (default).
+  2. clavicle_only    : Rotate clavicle/shoulder only (IK translate untouched).
+  3. clavicle_and_ik  : Clavicle rotation + residual IK wrist translation.
+  4. ik_only          : IK wrist translation only (clavicle untouched).
+- Locks start & end frames by default (fade-in 3 / fade-out 3) to protect
+  boundary poses and animation loop seams.
 - Prefers PySide6 + shiboken6 (Maya 2025/2026/2027+), falls back automatically
   to PySide2 + shiboken2 (Maya 2022/2023/2024).
 - Singleton window management with 100% Chinese ToolTip coverage.
@@ -31,7 +35,13 @@ import maya.OpenMayaUI as omui
 from . import math_utils, maya_ops
 
 WINDOW_OBJECT_NAME = "IKElbowSmootherMainWindow"
-WINDOW_TITLE = "IK Elbow Smoother - IK 手肘防弹跳平滑工具"
+WINDOW_TITLE = "IK Elbow Smoother"
+
+MODE_STRETCH_ONLY = "stretch_only"
+MODE_CLAVICLE_AND_STRETCH = "clavicle_and_stretch"
+MODE_CLAVICLE_ONLY = "clavicle_only"
+MODE_CLAVICLE_AND_IK = "clavicle_and_ik"
+MODE_IK_ONLY = "ik_only"
 
 _WINDOW_INSTANCE: Optional["IKElbowSmootherDialog"] = None
 
@@ -58,6 +68,14 @@ def _qt_align_right_vcenter():
 def _qt_msg_buttons():
     std = getattr(QtWidgets.QMessageBox, "StandardButton", QtWidgets.QMessageBox)
     return std.Yes, std.No
+
+
+def _set_form_row_visible(form: QtWidgets.QFormLayout, field: QtWidgets.QWidget, visible: bool) -> None:
+    """Show/hide a QFormLayout row across both PySide2 (Qt5) and PySide6 (Qt6)."""
+    label = form.labelForField(field)
+    if label is not None:
+        label.setVisible(visible)
+    field.setVisible(visible)
 
 
 def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
@@ -93,7 +111,7 @@ def close_existing_ui() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Reusable paired Slider + DoubleSpinBox control
+# Reusable paired Slider + DoubleSpinBox control (native Maya chrome)
 # ---------------------------------------------------------------------------
 
 class FloatSliderRow(QtWidgets.QWidget):
@@ -119,10 +137,10 @@ class FloatSliderRow(QtWidgets.QWidget):
 
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
         self.slider = QtWidgets.QSlider(_qt_horizontal(), self)
-        self.slider.setMinimumWidth(160)
+        self.slider.setMinimumWidth(140)
         self.slider.setRange(int(round(minimum * self._scale)), int(round(maximum * self._scale)))
         self.slider.setValue(int(round(value * self._scale)))
 
@@ -133,7 +151,7 @@ class FloatSliderRow(QtWidgets.QWidget):
         self.spin.setValue(value)
         if suffix:
             self.spin.setSuffix(suffix)
-        self.spin.setFixedWidth(90)
+        self.spin.setFixedWidth(78)
 
         if tooltip:
             self.setToolTip(tooltip)
@@ -175,155 +193,129 @@ class FloatSliderRow(QtWidgets.QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Main tool dialog
+# Main tool dialog (native Maya look & feel)
 # ---------------------------------------------------------------------------
 
 class IKElbowSmootherDialog(QtWidgets.QDialog):
-    """Streamlined Maya tool panel adjusting ONLY Stretch Up / Stretch Low."""
+    """Native Maya-styled panel for IK Elbow Smoother."""
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
         super().__init__(parent)
         self.setObjectName(WINDOW_OBJECT_NAME)
-        self.setWindowTitle(f"{WINDOW_TITLE} ({QT_BINDING})")
+        self.setWindowTitle(WINDOW_TITLE)
         self.setWindowFlags(self.windowFlags() | _qt_window_flag())
-        self.setMinimumWidth(510)
-        self.resize(540, 740)
+        self.setMinimumWidth(440)
+        self.resize(470, 660)
         self._drag_start_weight: Optional[float] = None
 
         self._build_ui()
         self._connect_signals()
+        self._on_solve_mode_changed()
+        self._on_key_mode_changed()
         self._sync_playback_range()
         self._refresh_layer_status()
 
     # ------------------------------------------------------------------
-    # UI Construction
+    # UI Construction (inherits Maya native palette & control chrome)
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        self.setStyleSheet(
-            """
-            QLabel#promiseBanner {
-                background-color: #263645;
-                color: #cfe6ff;
-                border: 1px solid #3c5b78;
-                border-radius: 4px;
-                padding: 6px 8px;
-                font-weight: bold;
-            }
-            QGroupBox {
-                font-weight: bold;
-                border: 1px solid #555555;
-                border-radius: 4px;
-                margin-top: 8px;
-                padding-top: 8px;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 8px;
-                padding: 0 4px;
-            }
-            QPushButton#autoPickBtn {
-                background-color: #3a5a40;
-                color: #ffffff;
-                font-weight: bold;
-                padding: 6px 10px;
-                border-radius: 4px;
-            }
-            QPushButton#autoPickBtn:hover {
-                background-color: #497251;
-            }
-            QPushButton#applyBtn {
-                background-color: #2f6f9f;
-                color: #ffffff;
-                font-weight: bold;
-                padding: 7px 12px;
-                border-radius: 4px;
-            }
-            QPushButton#applyBtn:hover {
-                background-color: #3a84bd;
-            }
-            QPushButton#applyBtn:pressed {
-                background-color: #24577d;
-            }
-            QPlainTextEdit#reportBox {
-                background-color: #252525;
-                color: #dcdcdc;
-                border: 1px solid #444444;
-                border-radius: 3px;
-                font-family: "Microsoft YaHei", Consolas, monospace;
-                font-size: 11px;
-            }
-            """
-        )
-
         root_layout = QtWidgets.QVBoxLayout(self)
-        root_layout.setContentsMargins(10, 10, 10, 10)
-        root_layout.setSpacing(8)
+        root_layout.setContentsMargins(8, 8, 8, 8)
+        root_layout.setSpacing(6)
 
-        banner = QtWidgets.QLabel(
-            "安全承诺：不改 IK 位移/旋转/缩放 · 不动骨骼 · 仅微调 Stretch Up / Low 写入稀疏动画层",
-            self,
-        )
-        banner.setObjectName("promiseBanner")
-        banner.setWordWrap(True)
-        root_layout.addWidget(banner)
-
-        # 1. Target Controller & Stretch Attributes
-        rig_group = QtWidgets.QGroupBox("1. 一键自动识别（选中 IK 手腕控制器即可）", self)
+        # 1. Mode & Rig targets
+        rig_group = QtWidgets.QGroupBox("目标与模式", self)
         rig_layout = QtWidgets.QVBoxLayout(rig_group)
-        rig_layout.setSpacing(6)
+        rig_layout.setContentsMargins(8, 8, 8, 8)
+        rig_layout.setSpacing(5)
 
-        self.btn_auto_pick = QtWidgets.QPushButton("一键自动识别（选中 IK 手腕控制器即可全自动填入）", self)
-        self.btn_auto_pick.setObjectName("autoPickBtn")
-        self.btn_auto_pick.setMinimumHeight(30)
-        self.btn_auto_pick.setToolTip(
-            "在视口里只需选中 1 个 IK 手腕控制器（如 rt_hand_ik_ctrl），点此按钮将自动识别：\n"
-            "1. 控制器上的上臂/下臂拉伸属性（stretch_up / stretch_low）；\n"
-            "2. 对应的肩、肘、腕三节骨骼（仅用于只读测算角度，绝不修改骨骼）。"
+        rig_form = QtWidgets.QFormLayout()
+        rig_form.setLabelAlignment(_qt_align_right_vcenter())
+        rig_form.setContentsMargins(0, 0, 0, 0)
+        rig_form.setSpacing(5)
+
+        self.cb_solve_mode = QtWidgets.QComboBox(self)
+        self.cb_solve_mode.addItem("拉伸属性 (Stretch Up / Low)", MODE_STRETCH_ONLY)
+        self.cb_solve_mode.addItem("肩膀旋转 + 拉伸", MODE_CLAVICLE_AND_STRETCH)
+        self.cb_solve_mode.addItem("肩膀旋转 (仅锁骨)", MODE_CLAVICLE_ONLY)
+        self.cb_solve_mode.addItem("肩膀旋转 + IK 位移", MODE_CLAVICLE_AND_IK)
+        self.cb_solve_mode.addItem("IK 位移", MODE_IK_ONLY)
+        self.cb_solve_mode.setToolTip(
+            "选择修正方式（切换重算会自动清零同一动画层上其他模式的旧曲线）：\n"
+            "- 拉伸属性：只调上/下臂 Stretch 属性，不动 IK 变换和骨骼；\n"
+            "- 肩膀旋转 + 拉伸：优先旋转锁骨，剩余差值再由 Stretch 微拉兜底，IK 位移 0 改动；\n"
+            "- 肩膀旋转：只旋转锁骨控制器，IK 位移保持不变；\n"
+            "- 肩膀旋转 + IK 位移：优先转锁骨，剩余差值交给 IK 手腕位移；\n"
+            "- IK 位移：只微调 IK 手腕位移，不动锁骨和拉伸属性。"
         )
-        rig_layout.addWidget(self.btn_auto_pick)
+        rig_form.addRow("工作模式:", self.cb_solve_mode)
 
-        ctrl_grid = QtWidgets.QGridLayout()
-        ctrl_grid.setSpacing(6)
+        ik_row = QtWidgets.QWidget(self)
+        ik_hbox = QtWidgets.QHBoxLayout(ik_row)
+        ik_hbox.setContentsMargins(0, 0, 0, 0)
+        ik_hbox.setSpacing(4)
+        self.le_ik_ctrl = QtWidgets.QLineEdit(ik_row)
+        self.le_ik_ctrl.setToolTip("IK 手腕控制器节点名。")
+        self.btn_pick_ik_ctrl = QtWidgets.QPushButton("拾取", ik_row)
+        self.btn_pick_ik_ctrl.setFixedWidth(48)
+        self.btn_pick_ik_ctrl.setToolTip("拾取当前选中的 IK 手腕控制器，并刷新其拉伸属性列表。")
+        self.btn_auto_pick = QtWidgets.QPushButton("自动识别", ik_row)
+        self.btn_auto_pick.setFixedWidth(68)
+        self.btn_auto_pick.setToolTip(
+            "在视口选中 IK 手腕控制器（或 ikHandle / 肩关节），自动识别三节骨骼、锁骨控制器与拉伸属性。"
+        )
+        ik_hbox.addWidget(self.le_ik_ctrl, 1)
+        ik_hbox.addWidget(self.btn_pick_ik_ctrl, 0)
+        ik_hbox.addWidget(self.btn_auto_pick, 0)
+        rig_form.addRow("IK 控制器:", ik_row)
 
-        self.le_ik_ctrl = QtWidgets.QLineEdit(self)
-        self.le_ik_ctrl.setToolTip("IK 手腕控制器名称（仅修改其上/下臂拉伸自定义属性，绝不修改位移/旋转/缩放）。")
-        self.btn_pick_ik_ctrl = QtWidgets.QPushButton("拾取", self)
-        self.btn_pick_ik_ctrl.setFixedWidth(54)
-        self.btn_pick_ik_ctrl.setToolTip("拾取当前选中的 IK 手腕控制器，并自动刷新其自定义拉伸属性列表。")
-
-        lbl_ik = QtWidgets.QLabel("IK 控制器:", self)
-        lbl_ik.setAlignment(_qt_align_right_vcenter())
-        ctrl_grid.addWidget(lbl_ik, 0, 0)
-        ctrl_grid.addWidget(self.le_ik_ctrl, 0, 1, 1, 3)
-        ctrl_grid.addWidget(self.btn_pick_ik_ctrl, 0, 4)
-
-        self.cb_stretch_up = QtWidgets.QComboBox(self)
+        # Stretch attribute row (visible only in stretch_only mode)
+        self.stretch_row = QtWidgets.QWidget(self)
+        st_hbox = QtWidgets.QHBoxLayout(self.stretch_row)
+        st_hbox.setContentsMargins(0, 0, 0, 0)
+        st_hbox.setSpacing(4)
+        self.cb_stretch_up = QtWidgets.QComboBox(self.stretch_row)
         self.cb_stretch_up.setEditable(True)
-        self.cb_stretch_up.setToolTip("上臂拉伸自定义属性名（例如 TrapMan01 的 stretch_up）；支持自动识别或手动下拉选择。")
-
-        self.cb_stretch_low = QtWidgets.QComboBox(self)
+        self.cb_stretch_up.setToolTip("上臂拉伸自定义属性名（如 stretch_up）。")
+        self.cb_stretch_low = QtWidgets.QComboBox(self.stretch_row)
         self.cb_stretch_low.setEditable(True)
-        self.cb_stretch_low.setToolTip("下臂拉伸自定义属性名（例如 TrapMan01 的 stretch_low）；支持自动识别或手动下拉选择。")
+        self.cb_stretch_low.setToolTip("下臂拉伸自定义属性名（如 stretch_low）。")
+        lbl_low = QtWidgets.QLabel("下臂:", self.stretch_row)
+        lbl_low.setToolTip("下臂拉伸自定义属性名。")
+        st_hbox.addWidget(self.cb_stretch_up, 1)
+        st_hbox.addWidget(lbl_low, 0)
+        st_hbox.addWidget(self.cb_stretch_low, 1)
+        rig_form.addRow("上臂拉伸:", self.stretch_row)
 
-        lbl_up = QtWidgets.QLabel("上臂拉伸:", self)
-        lbl_up.setAlignment(_qt_align_right_vcenter())
-        lbl_low = QtWidgets.QLabel("下臂拉伸:", self)
-        lbl_low.setAlignment(_qt_align_right_vcenter())
+        # Clavicle row (visible in clavicle_only / clavicle_and_ik modes)
+        self.clav_row = QtWidgets.QWidget(self)
+        cl_hbox = QtWidgets.QHBoxLayout(self.clav_row)
+        cl_hbox.setContentsMargins(0, 0, 0, 0)
+        cl_hbox.setSpacing(4)
+        self.le_clavicle = QtWidgets.QLineEdit(self.clav_row)
+        self.le_clavicle.setToolTip("锁骨/肩膀控制器节点名（仅写入旋转增量）。")
+        self.btn_pick_clavicle = QtWidgets.QPushButton("拾取", self.clav_row)
+        self.btn_pick_clavicle.setFixedWidth(48)
+        self.btn_pick_clavicle.setToolTip("拾取当前选中的锁骨/肩膀控制器。")
+        self.btn_clear_clavicle = QtWidgets.QPushButton("清空", self.clav_row)
+        self.btn_clear_clavicle.setFixedWidth(48)
+        self.btn_clear_clavicle.setToolTip("清空锁骨控制器。")
+        cl_hbox.addWidget(self.le_clavicle, 1)
+        cl_hbox.addWidget(self.btn_pick_clavicle, 0)
+        cl_hbox.addWidget(self.btn_clear_clavicle, 0)
+        rig_form.addRow("锁骨控制器:", self.clav_row)
 
-        ctrl_grid.addWidget(lbl_up, 1, 0)
-        ctrl_grid.addWidget(self.cb_stretch_up, 1, 1)
-        ctrl_grid.addWidget(lbl_low, 1, 2)
-        ctrl_grid.addWidget(self.cb_stretch_low, 1, 3, 1, 2)
-        rig_layout.addLayout(ctrl_grid)
+        self._rig_form = rig_form
+        rig_layout.addLayout(rig_form)
 
-        # Collapsible read-only measurement joints drawer (keeps UI uncluttered)
-        self.btn_toggle_joints = QtWidgets.QPushButton("▸ 查看/微调只读测距骨骼（肩 / 肘 / 腕，自动识别已填好）", self)
+        # Collapsible joints drawer
+        self.btn_toggle_joints = QtWidgets.QPushButton("▸ 骨骼节点 (肩 / 肘 / 腕)", self)
         self.btn_toggle_joints.setCheckable(True)
         self.btn_toggle_joints.setChecked(False)
         self.btn_toggle_joints.setFlat(True)
-        self.btn_toggle_joints.setStyleSheet("text-align: left; color: #aaaaaa; padding: 2px 0;")
-        self.btn_toggle_joints.setToolTip("展开查看自动识别出的肩、肘、腕三节测距骨骼（工具仅只读测距，绝不改动骨骼）。")
+        self.btn_toggle_joints.setStyleSheet("text-align: left; padding: 1px 0;")
+        self.btn_toggle_joints.setToolTip("展开查看或手动指定肩、肘、腕三节测距骨骼（只读测距，不会修改骨骼）。")
         rig_layout.addWidget(self.btn_toggle_joints)
 
         self.joints_panel = QtWidgets.QWidget(self)
@@ -331,204 +323,230 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         joints_grid.setContentsMargins(0, 2, 0, 0)
         joints_grid.setSpacing(4)
         self.le_shoulder, self.btn_pick_shoulder = self._add_node_row(
-            joints_grid, 0, "肩关节 (只读):", "仅用于只读测量上臂长度与肩部实时位置，绝不写入任何关键帧。"
+            joints_grid, 0, "肩关节:", "只读测量上臂长度与肩部位置。"
         )
         self.le_elbow, self.btn_pick_elbow = self._add_node_row(
-            joints_grid, 1, "肘关节 (只读):", "仅用于只读测量手肘实时弯曲角度，绝不写入任何关键帧。"
+            joints_grid, 1, "肘关节:", "只读测量手肘弯曲角度。"
         )
         self.le_wrist, self.btn_pick_wrist = self._add_node_row(
-            joints_grid, 2, "腕关节 (只读):", "仅用于只读测量前臂长度，绝不写入任何关键帧。"
+            joints_grid, 2, "腕关节:", "只读测量前臂长度与偏移。"
         )
         self.joints_panel.setVisible(False)
         rig_layout.addWidget(self.joints_panel)
 
         root_layout.addWidget(rig_group)
 
-        # 2. Range, Sparse Keying & AnimLayer
-        range_group = QtWidgets.QGroupBox("2. 帧范围与仅 K 稀疏关键帧", self)
+        # 2. Range, boundary lock, keying mode & layer
+        range_group = QtWidgets.QGroupBox("帧范围与关键帧", self)
         range_grid = QtWidgets.QGridLayout(range_group)
-        range_grid.setSpacing(6)
+        range_grid.setContentsMargins(8, 8, 8, 8)
+        range_grid.setSpacing(5)
 
         self.sp_start = QtWidgets.QSpinBox(self)
         self.sp_start.setRange(-100000, 100000)
-        self.sp_start.setToolTip("平滑处理的起始帧。")
+        self.sp_start.setToolTip("处理起始帧。")
 
         self.sp_end = QtWidgets.QSpinBox(self)
         self.sp_end.setRange(-100000, 100000)
-        self.sp_end.setToolTip("平滑处理的结束帧。")
+        self.sp_end.setToolTip("处理结束帧。")
 
-        self.btn_sync_range = QtWidgets.QPushButton("读取时间轴", self)
-        self.btn_sync_range.setToolTip("读取 Maya 当前播放范围（Playback Range）起止帧。")
+        self.btn_sync_range = QtWidgets.QPushButton("时间轴", self)
+        self.btn_sync_range.setFixedWidth(56)
+        self.btn_sync_range.setToolTip("读取 Maya 当前播放范围起止帧。")
 
-        range_grid.addWidget(QtWidgets.QLabel("起止帧:", self), 0, 0)
+        range_grid.addWidget(QtWidgets.QLabel("帧范围:", self), 0, 0)
         range_grid.addWidget(self.sp_start, 0, 1)
-        range_grid.addWidget(QtWidgets.QLabel("至", self), 0, 2)
+        range_grid.addWidget(QtWidgets.QLabel("-", self), 0, 2)
         range_grid.addWidget(self.sp_end, 0, 3)
         range_grid.addWidget(self.btn_sync_range, 0, 4)
 
-        self.sp_fade_in = QtWidgets.QSpinBox(self)
-        self.sp_fade_in.setRange(0, 500)
-        self.sp_fade_in.setValue(0)
-        self.sp_fade_in.setToolTip("开头渐入过渡帧数（只修中间一段动画时建议填 2~5 帧防跳变；整段填 0）。")
-
-        self.sp_fade_out = QtWidgets.QSpinBox(self)
-        self.sp_fade_out.setRange(0, 500)
-        self.sp_fade_out.setValue(0)
-        self.sp_fade_out.setToolTip("结尾渐出过渡帧数（只修中间一段动画时建议填 2~5 帧防跳变；整段填 0）。")
-
-        range_grid.addWidget(QtWidgets.QLabel("首尾淡入/出:", self), 1, 0)
-        range_grid.addWidget(self.sp_fade_in, 1, 1)
-        range_grid.addWidget(QtWidgets.QLabel("/", self), 1, 2)
-        range_grid.addWidget(self.sp_fade_out, 1, 3)
-        range_grid.addWidget(QtWidgets.QLabel("帧", self), 1, 4)
-
-        self.cb_key_mode = QtWidgets.QComboBox(self)
-        self.cb_key_mode.addItem("智能稀疏关键帧 (推荐 · 非满帧)", "sparse_adaptive")
-        self.cb_key_mode.addItem("仅现有关键帧 (1帧不多加)", "existing_keys_only")
-        self.cb_key_mode.addItem("逐帧烘焙 (满帧)", "every_frame")
-        self.cb_key_mode.setToolTip(
-            "选择写入 Additive 动画层的 K 帧方式：\n"
-            "- 智能稀疏关键帧：只在过渡弧线关键位置 K 极少数帧并拟合平滑贝塞尔切线；\n"
-            "- 仅现有关键帧：严格只在原 stretch_up/low 已 K 过的帧号上写增量，1 帧不多加；\n"
-            "- 逐帧烘焙：每帧都写。"
+        self.chk_lock_bounds = QtWidgets.QCheckBox("锁定首尾帧", self)
+        self.chk_lock_bounds.setChecked(True)
+        self.chk_lock_bounds.setToolTip(
+            "默认勾选：强制起始帧与结束帧修正量为 0（即使淡入/淡出设为 0 也锁死首尾），防止首尾幅度变化和循环接缝跳变。"
         )
 
-        self.chk_prefer_existing = QtWidgets.QCheckBox("对齐原关键帧", self)
+        fade_row = QtWidgets.QWidget(self)
+        fade_hbox = QtWidgets.QHBoxLayout(fade_row)
+        fade_hbox.setContentsMargins(0, 0, 0, 0)
+        fade_hbox.setSpacing(4)
+        self.sp_fade_in = QtWidgets.QSpinBox(fade_row)
+        self.sp_fade_in.setRange(0, 500)
+        self.sp_fade_in.setValue(3)
+        self.sp_fade_in.setToolTip("开头渐入过渡帧数（默认 3 帧，平滑过渡至首帧不动）。")
+        self.sp_fade_out = QtWidgets.QSpinBox(fade_row)
+        self.sp_fade_out.setRange(0, 500)
+        self.sp_fade_out.setValue(3)
+        self.sp_fade_out.setToolTip("结尾渐出过渡帧数（默认 3 帧，平滑收回到尾帧不动）。")
+        lbl_fi = QtWidgets.QLabel("淡入:", fade_row)
+        lbl_fi.setToolTip("开头渐入过渡帧数。")
+        lbl_fo = QtWidgets.QLabel("淡出:", fade_row)
+        lbl_fo.setToolTip("结尾渐出过渡帧数。")
+        fade_hbox.addWidget(lbl_fi, 0)
+        fade_hbox.addWidget(self.sp_fade_in, 1)
+        fade_hbox.addWidget(lbl_fo, 0)
+        fade_hbox.addWidget(self.sp_fade_out, 1)
+
+        range_grid.addWidget(self.chk_lock_bounds, 1, 0, 1, 2)
+        range_grid.addWidget(fade_row, 1, 2, 1, 3)
+
+        self.cb_key_mode = QtWidgets.QComboBox(self)
+        self.cb_key_mode.addItem("智能稀疏", "sparse_adaptive")
+        self.cb_key_mode.addItem("仅原关键帧", "existing_keys_only")
+        self.cb_key_mode.addItem("逐帧", "every_frame")
+        self.cb_key_mode.setToolTip(
+            "Additive 动画层关键帧方式：\n"
+            "- 智能稀疏：自动删减冗余帧并拟合平滑切线；\n"
+            "- 仅原关键帧：只在原关键帧位置写入（若开启锁定首尾帧且边界无原帧，会补 0 值锚点）；\n"
+            "- 逐帧：每帧写入。"
+        )
+
+        self.chk_prefer_existing = QtWidgets.QCheckBox("对齐原帧", self)
         self.chk_prefer_existing.setChecked(True)
-        self.chk_prefer_existing.setToolTip("智能稀疏模式下，优先将新增关键帧对齐到你原本已经 K 过的帧号。")
+        self.chk_prefer_existing.setToolTip("智能稀疏模式下优先对齐控制器原有关键帧。")
 
-        self.cb_sparse_precision = QtWidgets.QComboBox(self)
-        self.cb_sparse_precision.addItem("紧致（更贴合曲线）", 0.05)
-        self.cb_sparse_precision.addItem("标准（推荐 · 帧少且顺滑）", 0.12)
-        self.cb_sparse_precision.addItem("极简（最少关键帧）", 0.25)
-        self.cb_sparse_precision.setCurrentIndex(1)
-        self.cb_sparse_precision.setToolTip("智能稀疏模式的精简程度：越极简则 Graph Editor 关键帧越少。")
-
-        range_grid.addWidget(QtWidgets.QLabel("K 帧方式:", self), 2, 0)
+        range_grid.addWidget(QtWidgets.QLabel("关键帧:", self), 2, 0)
         range_grid.addWidget(self.cb_key_mode, 2, 1, 1, 3)
         range_grid.addWidget(self.chk_prefer_existing, 2, 4)
 
-        range_grid.addWidget(QtWidgets.QLabel("稀疏精简:", self), 3, 0)
+        self.cb_sparse_precision = QtWidgets.QComboBox(self)
+        self.cb_sparse_precision.addItem("紧致", 0.05)
+        self.cb_sparse_precision.addItem("标准", 0.12)
+        self.cb_sparse_precision.addItem("极简", 0.25)
+        self.cb_sparse_precision.setCurrentIndex(1)
+        self.cb_sparse_precision.setToolTip("智能稀疏模式拟合容差：越极简关键帧越少，越紧致越贴合解算曲线。")
+
+        range_grid.addWidget(QtWidgets.QLabel("精简度:", self), 3, 0)
         range_grid.addWidget(self.cb_sparse_precision, 3, 1, 1, 4)
 
         self.le_layer_name = QtWidgets.QLineEdit(maya_ops.DEFAULT_LAYER_NAME, self)
-        self.le_layer_name.setToolTip("结果写入的独立 Additive AnimLayer 名称；重复点击应用会自动覆盖，不叠加雪球。")
-        self.lbl_layer_status = QtWidgets.QLabel("状态: 未创建", self)
-        self.lbl_layer_status.setToolTip("显示目标动画层当前状态。")
+        self.le_layer_name.setToolTip("目标 Additive AnimLayer 名称；重复应用会自动覆盖该层。")
+        self.lbl_layer_status = QtWidgets.QLabel("未创建", self)
+        self.lbl_layer_status.setToolTip("目标动画层当前状态。")
 
-        range_grid.addWidget(QtWidgets.QLabel("目标动画层:", self), 4, 0)
+        range_grid.addWidget(QtWidgets.QLabel("动画层:", self), 4, 0)
         range_grid.addWidget(self.le_layer_name, 4, 1, 1, 3)
         range_grid.addWidget(self.lbl_layer_status, 4, 4)
 
         root_layout.addWidget(range_group)
 
-        # 3. Three Intuitive Plain-Language Sliders
-        param_group = QtWidgets.QGroupBox("3. 过渡手感调节（大白话 3 滑杆）", self)
+        # 3. Parameters (mode-sensitive clean sliders)
+        param_group = QtWidgets.QGroupBox("参数", self)
         param_vbox = QtWidgets.QVBoxLayout(param_group)
+        param_vbox.setContentsMargins(8, 8, 8, 8)
         param_vbox.setSpacing(6)
 
         preset_row = QtWidgets.QHBoxLayout()
-        preset_row.setSpacing(6)
-        self.btn_preset_light = QtWidgets.QPushButton("轻柔防弹 (上限 2.5%)", self)
-        self.btn_preset_light.setToolTip("适合追求极限自然的游戏动画：几乎看不出任何拉长，专门柔和化绷直瞬间。")
-        self.btn_preset_std = QtWidgets.QPushButton("标准顺滑 (上限 3.5%)", self)
-        self.btn_preset_std.setToolTip("默认推荐：兼顾消除绷直咔哒弹跳和抹平反复一伸一缩抽搐。")
-        self.btn_preset_strong = QtWidgets.QPushButton("强力缓震 (上限 5.0%)", self)
-        self.btn_preset_strong.setToolTip("适合幅度很大的拖拽或重武器动作，提供更绵软的进出绷直阻尼。")
+        preset_row.setSpacing(4)
+        self.btn_preset_light = QtWidgets.QPushButton("轻柔", self)
+        self.btn_preset_light.setToolTip("轻柔缓冲：缓冲 40%、平滑 35%、微拉上限 2.5%、肩膀最大角 8°。")
+        self.btn_preset_std = QtWidgets.QPushButton("标准", self)
+        self.btn_preset_std.setToolTip("标准均衡：缓冲 55%、平滑 50%、微拉上限 3.5%、肩膀最大角 12°。")
+        self.btn_preset_strong = QtWidgets.QPushButton("强力", self)
+        self.btn_preset_strong.setToolTip("强力缓震：缓冲 75%、平滑 70%、微拉上限 5.0%、肩膀最大角 16°。")
         for btn in (self.btn_preset_light, self.btn_preset_std, self.btn_preset_strong):
             preset_row.addWidget(btn)
         param_vbox.addLayout(preset_row)
 
         form = QtWidgets.QFormLayout()
         form.setLabelAlignment(_qt_align_right_vcenter())
-        form.setSpacing(6)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(5)
 
         self.sl_cushion = FloatSliderRow(
             0.0, 100.0, 55.0, decimals=0, step=5.0, suffix="%",
-            tooltip="缓冲柔和度：数值越大，手臂靠近绷直时的阻尼越柔和，彻底消除“啪哒”一下锁死的硬弹跳感。",
+            tooltip="缓冲柔和度：数值越大，手臂靠近绷直时减速缓冲越柔和。",
             parent=self,
         )
         self.sl_smooth = FloatSliderRow(
             0.0, 100.0, 50.0, decimals=0, step=5.0, suffix="%",
-            tooltip="防抽搐平滑：专门抚平手肘反复“一伸一缩 / 一弹一弹”的碎抖动；0% 则仅做进出绷直缓冲。",
+            tooltip="防抽搐平滑：抚平手肘反复伸缩的碎抖动；0% 仅做进出绷直缓冲。",
             parent=self,
         )
         self.sl_max_stretch = FloatSliderRow(
             0.5, 15.0, 3.5, decimals=1, step=0.5, suffix="%",
-            tooltip="最大微拉上限：限制上下臂 Stretch Up / Low 最多只允许微调百分之几（默认 3.5% 肉眼几乎无感，绝不拉成橡皮筋）。",
+            tooltip="拉伸属性模式下允许的最大微拉百分比。",
+            parent=self,
+        )
+        self.sl_clav_share = FloatSliderRow(
+            0.0, 100.0, 65.0, decimals=0, step=5.0, suffix="%",
+            tooltip="肩膀旋转 + IK 位移协同模式下，由锁骨优先吸收的修正比例。",
+            parent=self,
+        )
+        self.sl_clav_max = FloatSliderRow(
+            0.0, 30.0, 12.0, decimals=1, step=0.5, suffix="°",
+            tooltip="锁骨旋转单帧最大软限幅补偿角度。",
             parent=self,
         )
         self.sl_weight = FloatSliderRow(
             0.0, 100.0, 100.0, decimals=0, step=5.0, suffix="%",
-            tooltip="动画层整体混合强度；生成结果层后直接拖动此滑杆即可在视口实时预览强弱。",
+            tooltip="结果动画层总权重；层存在时拖动可实时预览强弱。",
             parent=self,
         )
 
         form.addRow("缓冲柔和度:", self.sl_cushion)
         form.addRow("防抽搐平滑:", self.sl_smooth)
         form.addRow("最大微拉上限:", self.sl_max_stretch)
-        form.addRow("动画层总权重:", self.sl_weight)
+        form.addRow("肩膀分担:", self.sl_clav_share)
+        form.addRow("肩膀最大角:", self.sl_clav_max)
+        form.addRow("层权重:", self.sl_weight)
 
+        self._param_form = form
         param_vbox.addLayout(form)
         root_layout.addWidget(param_group)
 
-        # 4. Plain-language diagnostic report
-        report_group = QtWidgets.QGroupBox("4. 体检与处理效果报告", self)
+        # 4. Diagnostic report
+        report_group = QtWidgets.QGroupBox("诊断结果", self)
         report_layout = QtWidgets.QVBoxLayout(report_group)
+        report_layout.setContentsMargins(8, 8, 8, 8)
         self.txt_report = QtWidgets.QPlainTextEdit(self)
-        self.txt_report.setObjectName("reportBox")
         self.txt_report.setReadOnly(True)
-        self.txt_report.setMinimumHeight(135)
-        self.txt_report.setMaximumHeight(175)
-        self.txt_report.setToolTip("以直白中文展示接近绷直的帧段、弹跳改善比例、微拉幅度以及写入的稀疏关键帧数量。")
+        sys_font_enum = getattr(QtGui.QFontDatabase, "SystemFont", QtGui.QFontDatabase)
+        fixed_font = QtGui.QFontDatabase.systemFont(sys_font_enum.FixedFont)
+        fixed_font.setPointSize(9)
+        self.txt_report.setFont(fixed_font)
+        self.txt_report.setMinimumHeight(112)
+        self.txt_report.setMaximumHeight(150)
+        self.txt_report.setToolTip("显示识别结果、接近绷直帧段、弹跳变化、首尾帧状态及关键帧数量。")
         self.txt_report.setPlainText(
-            "使用步骤：\n"
-            "1. 在 Maya 视口选中 IK 手腕控制器（如 rt_hand_ik_ctrl），点上方绿色「一键自动识别」；\n"
-            "2. 点「体检分析」查看哪几帧在绷直弹跳，再点蓝色「应用平滑」写入独立稀疏动画层。\n"
-            "提示：不修改 IK 位移/旋转/缩放，不修改骨骼，随时可一键静音对比或 Ctrl+Z 撤回。"
+            "选中 IK 手腕控制器后点击「自动识别」，再执行「分析」或「应用」。"
         )
         report_layout.addWidget(self.txt_report)
         root_layout.addWidget(report_group)
 
-        # 5. Actions
+        # 5. Native Maya button bars
         primary_row = QtWidgets.QHBoxLayout()
-        primary_row.setSpacing(8)
-        self.btn_analyze = QtWidgets.QPushButton("体检分析 (只读)", self)
-        self.btn_analyze.setMinimumHeight(34)
-        self.btn_analyze.setToolTip("只读分析哪些帧存在绷直弹跳并预估改善效果，不修改场景，不污染撤销栈。")
+        primary_row.setSpacing(6)
+        self.btn_analyze = QtWidgets.QPushButton("分析", self)
+        self.btn_analyze.setMinimumHeight(28)
+        self.btn_analyze.setToolTip("只读分析当前帧段与预估效果，不修改场景，不记录撤销。")
 
-        self.btn_apply = QtWidgets.QPushButton("应用平滑 (仅改 Stretch Up / Low)", self)
-        self.btn_apply.setObjectName("applyBtn")
-        self.btn_apply.setMinimumHeight(34)
-        self.btn_apply.setToolTip(
-            "仅在独立 Additive 动画层中写入 Stretch Up / Stretch Low 的稀疏关键帧。\n"
-            "绝不修改 IK 位移/旋转/缩放与骨骼；支持重复改参覆盖和单步 Ctrl+Z 撤回。"
-        )
+        self.btn_apply = QtWidgets.QPushButton("应用", self)
+        self.btn_apply.setMinimumHeight(28)
+        self.btn_apply.setToolTip("按当前工作模式写入目标 Additive 动画层（单步 Ctrl+Z 可撤回）。")
         primary_row.addWidget(self.btn_analyze, 1)
         primary_row.addWidget(self.btn_apply, 2)
         root_layout.addLayout(primary_row)
 
         layer_row = QtWidgets.QHBoxLayout()
         layer_row.setSpacing(6)
-        self.btn_toggle_mute = QtWidgets.QPushButton("静音/启用层对比", self)
-        self.btn_toggle_mute.setToolTip("一键开关平滑动画层，在视口直观对比处理前后的顺滑度。")
+        self.btn_toggle_mute = QtWidgets.QPushButton("静音对比", self)
+        self.btn_toggle_mute.setToolTip("切换平滑动画层静音状态以对比原始动画。")
 
-        self.btn_bake = QtWidgets.QPushButton("烘焙合并到 Base", self)
-        self.btn_bake.setToolTip("满意后把 Stretch Up / Low 的修正层合并进 BaseAnimation 并删除临时层（支持单步 Ctrl+Z）。")
+        self.btn_bake = QtWidgets.QPushButton("烘焙合并", self)
+        self.btn_bake.setToolTip("将结果动画层合并至 BaseAnimation 并删除该层（支持单步 Ctrl+Z）。")
 
-        self.btn_delete_layer = QtWidgets.QPushButton("删除平滑层", self)
-        self.btn_delete_layer.setToolTip("删除结果动画层，瞬间恢复原状。")
+        self.btn_delete_layer = QtWidgets.QPushButton("删除层", self)
+        self.btn_delete_layer.setToolTip("删除目标平滑动画层。")
 
         layer_row.addWidget(self.btn_toggle_mute)
         layer_row.addWidget(self.btn_bake)
         layer_row.addWidget(self.btn_delete_layer)
         root_layout.addLayout(layer_row)
 
-        util_row = QtWidgets.QHBoxLayout()
-        self.btn_test_scene = QtWidgets.QPushButton("生成测试场景 (含 Stretch Up/Low 的拖拽演示动画)", self)
-        self.btn_test_scene.setToolTip("清空当前场景并生成带 stretch_up / stretch_low 驱动的拖拽测试动画，自动填好全部选项。")
-        util_row.addWidget(self.btn_test_scene)
-        root_layout.addLayout(util_row)
+        self.btn_test_scene = QtWidgets.QPushButton("生成测试场景", self)
+        self.btn_test_scene.setToolTip("清空当前场景并创建带锁骨与 stretch_up / stretch_low 的拖拽演示动画。")
+        root_layout.addWidget(self.btn_test_scene)
 
     def _add_node_row(
         self,
@@ -545,7 +563,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         edit.setToolTip(tooltip)
 
         pick_btn = QtWidgets.QPushButton("拾取", self)
-        pick_btn.setFixedWidth(54)
+        pick_btn.setFixedWidth(48)
         pick_btn.setToolTip(f"填入当前 Maya 选中的节点。{tooltip}")
 
         grid.addWidget(lbl, row, 0)
@@ -558,8 +576,11 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
     # ------------------------------------------------------------------
 
     def _connect_signals(self) -> None:
+        self.cb_solve_mode.currentIndexChanged.connect(self._on_solve_mode_changed)
         self.btn_auto_pick.clicked.connect(self._on_auto_pick)
         self.btn_pick_ik_ctrl.clicked.connect(self._on_pick_ik_ctrl)
+        self.btn_pick_clavicle.clicked.connect(lambda: self._pick_single(self.le_clavicle))
+        self.btn_clear_clavicle.clicked.connect(lambda: self.le_clavicle.clear())
         self.btn_pick_shoulder.clicked.connect(lambda: self._pick_single(self.le_shoulder))
         self.btn_pick_elbow.clicked.connect(lambda: self._pick_single(self.le_elbow))
         self.btn_pick_wrist.clicked.connect(lambda: self._pick_single(self.le_wrist))
@@ -569,9 +590,9 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         self.le_layer_name.textChanged.connect(self._refresh_layer_status)
         self.cb_key_mode.currentIndexChanged.connect(self._on_key_mode_changed)
 
-        self.btn_preset_light.clicked.connect(lambda: self._apply_preset(40.0, 35.0, 2.5))
-        self.btn_preset_std.clicked.connect(lambda: self._apply_preset(55.0, 50.0, 3.5))
-        self.btn_preset_strong.clicked.connect(lambda: self._apply_preset(75.0, 70.0, 5.0))
+        self.btn_preset_light.clicked.connect(lambda: self._apply_preset(40.0, 35.0, 2.5, 8.0))
+        self.btn_preset_std.clicked.connect(lambda: self._apply_preset(55.0, 50.0, 3.5, 12.0))
+        self.btn_preset_strong.clicked.connect(lambda: self._apply_preset(75.0, 70.0, 5.0, 16.0))
 
         self.sl_weight.valueChanged.connect(self._on_weight_changed)
         self.sl_weight.sliderPressed.connect(self._on_weight_drag_start)
@@ -588,10 +609,26 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _current_solve_mode(self) -> str:
+        return str(self.cb_solve_mode.currentData() or MODE_STRETCH_ONLY)
+
+    def _on_solve_mode_changed(self) -> None:
+        mode = self._current_solve_mode()
+        uses_stretch = mode in (MODE_STRETCH_ONLY, MODE_CLAVICLE_AND_STRETCH)
+        uses_clav = mode in (MODE_CLAVICLE_AND_STRETCH, MODE_CLAVICLE_ONLY, MODE_CLAVICLE_AND_IK)
+        is_combo = mode in (MODE_CLAVICLE_AND_STRETCH, MODE_CLAVICLE_AND_IK)
+
+        _set_form_row_visible(self._rig_form, self.stretch_row, uses_stretch)
+        _set_form_row_visible(self._rig_form, self.clav_row, uses_clav)
+
+        _set_form_row_visible(self._param_form, self.sl_max_stretch, uses_stretch)
+        _set_form_row_visible(self._param_form, self.sl_clav_share, is_combo)
+        _set_form_row_visible(self._param_form, self.sl_clav_max, uses_clav)
+
     def _on_toggle_joints(self, checked: bool) -> None:
         self.joints_panel.setVisible(checked)
         arrow = "▾" if checked else "▸"
-        self.btn_toggle_joints.setText(f"{arrow} 查看/微调只读测距骨骼（肩 / 肘 / 腕，自动识别已填好）")
+        self.btn_toggle_joints.setText(f"{arrow} 骨骼节点 (肩 / 肘 / 腕)")
 
     def _pick_single(self, target_edit: QtWidgets.QLineEdit) -> None:
         sel = maya_ops.get_selected_nodes()
@@ -638,7 +675,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
     def _on_auto_pick(self) -> None:
         detected = maya_ops.auto_detect_arm_rig()
         if not detected:
-            cmds.warning("[IK Elbow Smoother] 未识别到手臂 IK 链路，请先在视口选中 IK 手腕控制器。")
+            cmds.warning("[IK Elbow Smoother] 未识别到手臂 IK 链路，请先选中 IK 手腕控制器。")
             return
         if detected.get("shoulder"):
             self.le_shoulder.setText(str(detected["shoulder"]))
@@ -646,6 +683,10 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
             self.le_elbow.setText(str(detected["elbow"]))
         if detected.get("wrist"):
             self.le_wrist.setText(str(detected["wrist"]))
+        if detected.get("clavicle_ctrl"):
+            self.le_clavicle.setText(str(detected["clavicle_ctrl"]))
+        else:
+            self.le_clavicle.clear()
         if detected.get("ik_ctrl"):
             ctrl = str(detected["ik_ctrl"])
             self.le_ik_ctrl.setText(ctrl)
@@ -658,14 +699,16 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         up_name = self.cb_stretch_up.currentText().strip()
         low_name = self.cb_stretch_low.currentText().strip()
         lines = [
-            "=== 一键自动识别完成 ===",
-            f"IK 控制器 : {self.le_ik_ctrl.text() or '(未识别)'}",
-            f"拉伸属性  : {up_name or '(请手动选择)'} / {low_name or '(请手动选择)'}",
-            f"只读骨骼  : {self.le_shoulder.text()} -> {self.le_elbow.text()} -> {self.le_wrist.text()}",
-            "安全状态  : 仅微调以上两条拉伸属性，IK 位移/旋转/缩放与骨骼 0 改动。",
+            "自动识别完成:",
+            f"  IK 控制器 : {self.le_ik_ctrl.text() or '(未识别)'}",
+            f"  骨骼链路  : {self.le_shoulder.text()} -> {self.le_elbow.text()} -> {self.le_wrist.text()}",
+            f"  锁骨控制器: {self.le_clavicle.text() or '(未发现)'}",
+            f"  拉伸属性  : {up_name or '-'} / {low_name or '-'}",
         ]
-        if not up_name or not low_name:
-            lines.append("提示      : 当前控制器未发现默认命名的上/下臂拉伸属性，请在上方下拉框中指定。")
+        if self.le_ik_ctrl.text():
+            note = maya_ops.inspect_ctrl_constraint_note(self.le_ik_ctrl.text())
+            if note:
+                lines.append(f"  约束状态  : {note}")
         self.txt_report.setPlainText("\n".join(lines))
 
     def _on_key_mode_changed(self) -> None:
@@ -679,10 +722,17 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         self.sp_start.setValue(start)
         self.sp_end.setValue(end)
 
-    def _apply_preset(self, cushion: float, smooth: float, max_stretch: float) -> None:
+    def _apply_preset(
+        self,
+        cushion: float,
+        smooth: float,
+        max_stretch: float,
+        clav_max: float,
+    ) -> None:
         self.sl_cushion.setValue(cushion)
         self.sl_smooth.setValue(smooth)
         self.sl_max_stretch.setValue(max_stretch)
+        self.sl_clav_max.setValue(clav_max)
 
     def _on_weight_drag_start(self) -> None:
         layer_name = self._get_layer_name()
@@ -717,21 +767,26 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         layer_name = self._get_layer_name()
         exists = maya_ops.layer_exists(layer_name)
         if not exists:
-            self.lbl_layer_status.setText("状态: 未创建")
+            self.lbl_layer_status.setText("未创建")
             self.btn_toggle_mute.setEnabled(False)
             self.btn_bake.setEnabled(False)
             self.btn_delete_layer.setEnabled(False)
-            self.btn_toggle_mute.setText("静音/启用层对比")
+            self.btn_toggle_mute.setText("静音对比")
             return
 
         muted = maya_ops.is_layer_muted(layer_name)
-        self.lbl_layer_status.setText("状态: 已静音" if muted else "状态: 生效中")
+        self.lbl_layer_status.setText("已静音" if muted else "生效中")
         self.btn_toggle_mute.setEnabled(True)
         self.btn_bake.setEnabled(True)
         self.btn_delete_layer.setEnabled(True)
-        self.btn_toggle_mute.setText("恢复启用平滑层" if muted else "静音平滑层对比")
+        self.btn_toggle_mute.setText("启用层" if muted else "静音对比")
 
-    def _collect_target(self) -> maya_ops.StretchRigTarget:
+    def _collect_stretch_target(self, include_clavicle: bool = False) -> maya_ops.StretchRigTarget:
+        clav = None
+        if include_clavicle:
+            clav = self.le_clavicle.text().strip() or None
+            if not clav:
+                raise ValueError("当前模式需要指定锁骨控制器（可点「自动识别」或手动拾取）。")
         return maya_ops.StretchRigTarget(
             shoulder=self.le_shoulder.text().strip(),
             elbow=self.le_elbow.text().strip(),
@@ -739,23 +794,94 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
             ik_ctrl=self.le_ik_ctrl.text().strip(),
             stretch_up_attr=self.cb_stretch_up.currentText().strip(),
             stretch_low_attr=self.cb_stretch_low.currentText().strip(),
+            clavicle_ctrl=clav,
         )
 
-    def _collect_params(self) -> math_utils.StretchSmoothParams:
+    def _collect_stretch_params(self, include_clavicle: bool = False) -> math_utils.StretchSmoothParams:
         tol_pct = float(self.cb_sparse_precision.currentData() or 0.12)
+        clav_share = math_utils.clamp(self.sl_clav_share.value() / 100.0, 0.0, 1.0) if include_clavicle else 0.0
+        clav_max = self.sl_clav_max.value() if include_clavicle else 0.0
         return math_utils.StretchSmoothParams(
             cushion_strength=self.sl_cushion.value(),
             smooth_strength=self.sl_smooth.value(),
             max_stretch_pct=self.sl_max_stretch.value(),
             fade_in_frames=self.sp_fade_in.value(),
             fade_out_frames=self.sp_fade_out.value(),
+            lock_boundary_frames=bool(self.chk_lock_bounds.isChecked()),
+            clavicle_share=clav_share,
+            max_clavicle_angle_deg=clav_max,
             layer_weight=self.sl_weight.value() / 100.0,
             key_mode=str(self.cb_key_mode.currentData() or "sparse_adaptive"),
             sparse_tol_pct=tol_pct,
+            sparse_rot_tol=tol_pct * 2.1,
             prefer_existing_keys=bool(self.chk_prefer_existing.isChecked()),
         )
 
-    def _format_plain_report(
+    def _collect_arm_nodes(self, require_clavicle: bool = False) -> maya_ops.ArmRigNodes:
+        clav = self.le_clavicle.text().strip() or None
+        if require_clavicle and not clav:
+            raise ValueError("当前模式需要指定锁骨控制器（可点「自动识别」或手动拾取）。")
+        return maya_ops.ArmRigNodes(
+            shoulder=self.le_shoulder.text().strip(),
+            elbow=self.le_elbow.text().strip(),
+            wrist=self.le_wrist.text().strip(),
+            ik_ctrl=self.le_ik_ctrl.text().strip(),
+            clavicle_ctrl=clav,
+        )
+
+    def _collect_arm_params(self, mode: str) -> math_utils.SmoothParams:
+        c_norm = math_utils.clamp(self.sl_cushion.value() / 100.0, 0.0, 1.0)
+        s_norm = math_utils.clamp(self.sl_smooth.value() / 100.0, 0.0, 1.0)
+        tol_val = float(self.cb_sparse_precision.currentData() or 0.12)
+
+        if mode == MODE_CLAVICLE_ONLY:
+            clav_share = 1.0
+            write_clav = True
+            write_ik = False
+        elif mode == MODE_IK_ONLY:
+            clav_share = 0.0
+            write_clav = False
+            write_ik = True
+        else:  # MODE_CLAVICLE_AND_IK
+            clav_share = math_utils.clamp(self.sl_clav_share.value() / 100.0, 0.0, 1.0)
+            write_clav = clav_share > 1e-6
+            write_ik = True
+
+        knee_ratio = 0.96 - 0.07 * c_norm
+        cap_ratio = 0.996 - 0.021 * c_norm
+        sigma = 5.0 * s_norm
+        smooth_start = 0.84 - 0.16 * s_norm
+
+        return math_utils.SmoothParams(
+            knee_ratio=knee_ratio,
+            cap_ratio=cap_ratio,
+            gaussian_sigma=sigma,
+            smooth_start_ratio=smooth_start,
+            clavicle_share=clav_share,
+            max_clavicle_angle_deg=self.sl_clav_max.value(),
+            fade_in_frames=self.sp_fade_in.value(),
+            fade_out_frames=self.sp_fade_out.value(),
+            lock_boundary_frames=bool(self.chk_lock_bounds.isChecked()),
+            write_ik_translate=write_ik,
+            write_clavicle=write_clav,
+            layer_weight=self.sl_weight.value() / 100.0,
+            key_mode=str(self.cb_key_mode.currentData() or "sparse_adaptive"),
+            sparse_pos_tol=tol_val * 0.67,
+            sparse_rot_tol=tol_val * 2.1,
+            prefer_existing_keys=bool(self.chk_prefer_existing.isChecked()),
+        )
+
+    def _collect_stretch_attrs_to_clear(self) -> List[str]:
+        attrs = []
+        for a in (
+            self.cb_stretch_up.currentText().strip(),
+            self.cb_stretch_low.currentText().strip(),
+        ):
+            if a and a not in attrs:
+                attrs.append(a)
+        return attrs
+
+    def _format_stretch_report(
         self,
         title: str,
         res: math_utils.StretchSolveResult,
@@ -766,32 +892,67 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
     ) -> str:
         straight_frames = [frames[i] for i in res.straight_frame_indices if i < len(frames)]
         range_str = math_utils.format_frame_ranges(straight_frames)
-
         pop_drop = 0.0
         if res.before_max_pop_deg > 1e-4:
             pop_drop = 100.0 * (1.0 - res.after_max_pop_deg / res.before_max_pop_deg)
+        bound_str = "已锁定(0 偏移)" if self.chk_lock_bounds.isChecked() else "未锁定"
 
-        if res.before_max_pop_deg >= 25.0:
-            severity = "较明显弹跳"
-        elif res.before_max_pop_deg >= 10.0:
-            severity = "轻中度弹跳"
-        else:
-            severity = "整体较平稳"
+        mode_txt = (
+            f"肩膀旋转 + 拉伸 ({up_attr} / {low_attr})"
+            if self._current_solve_mode() == MODE_CLAVICLE_AND_STRETCH
+            else f"拉伸属性 ({up_attr} / {low_attr})"
+        )
+        offset_parts = [f"微拉最大 +{res.max_stretch_applied_pct:.2f}%"]
+        if self._current_solve_mode() == MODE_CLAVICLE_AND_STRETCH:
+            offset_parts.insert(0, f"锁骨最大 {res.max_clavicle_angle_deg:.2f}°")
 
         lines = [
-            f"=== {title} ===",
-            f"调整范围 : 仅微调 {up_attr} / {low_attr}（IK 位移/旋转/缩放 0 改动，骨骼 0 改动）",
-            f"接近绷直 : 原动画共 {res.before_straight_count} 帧（{range_str}），判定：{severity}",
-            f"过渡效果 : 最直肘角 {res.before_max_angle_deg:.1f}° -> {res.after_max_angle_deg:.1f}°，弹跳尖峰降低 {pop_drop:+.1f}%",
-            f"微拉幅度 : 上下臂等比例最大微拉 +{res.max_stretch_applied_pct:.2f}%（正常弯曲帧自动归 0）",
+            f"{title}",
+            f"  模式/属性 : {mode_txt} | 首尾帧: {bound_str}",
+            f"  接近绷直  : {res.before_straight_count} 帧 ({range_str})",
+            f"  最直肘角  : {res.before_max_angle_deg:.1f}° -> {res.after_max_angle_deg:.1f}° | 弹跳变化: {pop_drop:+.1f}%",
+            f"  偏移开销  : {' | '.join(offset_parts)}",
         ]
         if summary is not None and summary.total_frames > 0:
-            pct = 100.0 * (1.0 - summary.written_key_count / float(summary.total_frames))
-            lines.append(
-                f"关键帧数 : 仅写入 {summary.written_key_count} / {summary.total_frames} 帧（精简 {pct:.1f}%，非满帧，可直接手调）"
-            )
-            if summary.used_fallback:
-                lines.append("提示     : 该区间原拉伸属性关键帧不足 2 个，已自动切换为智能稀疏关键帧。")
+            key_parts = [f"拉伸 {summary.written_key_count}/{summary.total_frames}"]
+            if summary.keyed_clavicle_attrs:
+                key_parts.insert(0, f"锁骨 {summary.clavicle_key_count}/{summary.total_frames}")
+            lines.append(f"  关键帧数  : {' | '.join(key_parts)}")
+            if summary.used_fallback or summary.used_fallback_clavicle:
+                lines.append("  提示      : 区间原关键帧不足 2 个，已自动改用智能稀疏。")
+        return "\n".join(lines)
+
+    def _format_arm_report(
+        self,
+        title: str,
+        mode_label: str,
+        res: math_utils.SequenceSolveResult,
+        summary: Optional[maya_ops.ApplySummary] = None,
+    ) -> str:
+        b = res.before_metrics
+        a = res.after_metrics
+        pop_drop = 0.0
+        if b.max_angular_accel_deg > 1e-4:
+            pop_drop = 100.0 * (1.0 - a.max_angular_accel_deg / b.max_angular_accel_deg)
+        bound_str = "已锁定(0 偏移)" if self.chk_lock_bounds.isChecked() else "未锁定"
+
+        lines = [
+            f"{title}",
+            f"  模式      : {mode_label} | 首尾帧: {bound_str}",
+            f"  最直肘角  : {b.max_elbow_angle_deg:.1f}° -> {a.max_elbow_angle_deg:.1f}° | 弹跳变化: {pop_drop:+.1f}%",
+            f"  绷直帧数  : {b.near_straight_frame_count} -> {a.near_straight_frame_count} 帧",
+            f"  偏移开销  : 锁骨最大 {res.max_clavicle_angle_deg:.2f}° | IK 位移最大 {res.max_ik_offset:.3f} cm",
+        ]
+        if summary is not None and summary.total_frames > 0:
+            parts = []
+            if summary.keyed_ik_attrs:
+                parts.append(f"IK {summary.ik_key_count}/{summary.total_frames}")
+            if summary.keyed_clavicle_attrs:
+                parts.append(f"锁骨 {summary.clavicle_key_count}/{summary.total_frames}")
+            if parts:
+                lines.append(f"  关键帧数  : {' | '.join(parts)}")
+            if summary.used_fallback_ik or summary.used_fallback_clavicle:
+                lines.append("  提示      : 区间原关键帧不足 2 个，已自动改用智能稀疏。")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
@@ -800,62 +961,114 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
 
     def _on_analyze(self) -> None:
         try:
-            target = self._collect_target()
-            params = self._collect_params()
-            res, frames = maya_ops.analyze_stretch_smoothing(
-                target=target,
-                start_frame=self.sp_start.value(),
-                end_frame=self.sp_end.value(),
-                params=params,
-                layer_name=self._get_layer_name(),
-            )
-            self.txt_report.setPlainText(
-                self._format_plain_report(
-                    "只读体检与预估效果",
-                    res,
-                    frames,
-                    target.stretch_up_attr,
-                    target.stretch_low_attr,
+            mode = self._current_solve_mode()
+            sf = self.sp_start.value()
+            ef = self.sp_end.value()
+            layer_name = self._get_layer_name()
+
+            if mode in (MODE_STRETCH_ONLY, MODE_CLAVICLE_AND_STRETCH):
+                with_clav = (mode == MODE_CLAVICLE_AND_STRETCH)
+                target = self._collect_stretch_target(include_clavicle=with_clav)
+                params = self._collect_stretch_params(include_clavicle=with_clav)
+                res, frames = maya_ops.analyze_stretch_smoothing(
+                    target=target,
+                    start_frame=sf,
+                    end_frame=ef,
+                    params=params,
+                    layer_name=layer_name,
                 )
-            )
+                self.txt_report.setPlainText(
+                    self._format_stretch_report(
+                        "分析结果 (只读)",
+                        res,
+                        frames,
+                        target.stretch_up_attr,
+                        target.stretch_low_attr,
+                    )
+                )
+            else:
+                nodes = self._collect_arm_nodes(require_clavicle=(mode == MODE_CLAVICLE_ONLY))
+                params = self._collect_arm_params(mode)
+                res = maya_ops.analyze_arm_animation(
+                    nodes=nodes,
+                    start_frame=sf,
+                    end_frame=ef,
+                    params=params,
+                    layer_name=layer_name,
+                )
+                self.txt_report.setPlainText(
+                    self._format_arm_report(
+                        "分析结果 (只读)",
+                        self.cb_solve_mode.currentText(),
+                        res,
+                    )
+                )
         except Exception as exc:
-            self._handle_error("体检分析失败", exc)
+            self._handle_error("分析失败", exc)
 
     def _on_apply(self) -> None:
         try:
-            target = self._collect_target()
-            params = self._collect_params()
+            mode = self._current_solve_mode()
+            sf = self.sp_start.value()
+            ef = self.sp_end.value()
             layer_name = self._get_layer_name()
-            summary = maya_ops.apply_stretch_smoothing(
-                target=target,
-                start_frame=self.sp_start.value(),
-                end_frame=self.sp_end.value(),
-                params=params,
-                layer_name=layer_name,
-            )
-            self.le_layer_name.setText(summary.layer_name)
-            self._refresh_layer_status()
-            frames = list(range(summary.frame_start, summary.frame_end + 1))
-            self.txt_report.setPlainText(
-                self._format_plain_report(
-                    f"已应用至 {summary.layer_name} ({summary.frame_start}-{summary.frame_end})",
-                    summary.solve_result,
-                    frames,
-                    summary.stretch_up_attr,
-                    summary.stretch_low_attr,
-                    summary=summary,
+
+            if mode in (MODE_STRETCH_ONLY, MODE_CLAVICLE_AND_STRETCH):
+                with_clav = (mode == MODE_CLAVICLE_AND_STRETCH)
+                target = self._collect_stretch_target(include_clavicle=with_clav)
+                params = self._collect_stretch_params(include_clavicle=with_clav)
+                summary = maya_ops.apply_stretch_smoothing(
+                    target=target,
+                    start_frame=sf,
+                    end_frame=ef,
+                    params=params,
+                    layer_name=layer_name,
+                    clear_clavicle_ctrl=(None if with_clav else (self.le_clavicle.text().strip() or None)),
                 )
-            )
+                self.le_layer_name.setText(summary.layer_name)
+                self._refresh_layer_status()
+                frames = list(range(summary.frame_start, summary.frame_end + 1))
+                self.txt_report.setPlainText(
+                    self._format_stretch_report(
+                        f"已应用: {summary.layer_name} ({summary.frame_start}-{summary.frame_end})",
+                        summary.solve_result,
+                        frames,
+                        summary.stretch_up_attr,
+                        summary.stretch_low_attr,
+                        summary=summary,
+                    )
+                )
+            else:
+                nodes = self._collect_arm_nodes(require_clavicle=(mode == MODE_CLAVICLE_ONLY))
+                params = self._collect_arm_params(mode)
+                summary = maya_ops.apply_elbow_smoothing(
+                    nodes=nodes,
+                    start_frame=sf,
+                    end_frame=ef,
+                    params=params,
+                    layer_name=layer_name,
+                    clear_stretch_attrs=self._collect_stretch_attrs_to_clear(),
+                )
+                self.le_layer_name.setText(summary.layer_name)
+                self._refresh_layer_status()
+                self.txt_report.setPlainText(
+                    self._format_arm_report(
+                        f"已应用: {summary.layer_name} ({summary.frame_start}-{summary.frame_end})",
+                        self.cb_solve_mode.currentText(),
+                        summary.solve_result,
+                        summary=summary,
+                    )
+                )
         except Exception as exc:
-            self._handle_error("应用平滑失败", exc)
+            self._handle_error("应用失败", exc)
 
     def _on_toggle_mute(self) -> None:
         try:
             layer_name = self._get_layer_name()
             muted = maya_ops.toggle_layer_mute(layer_name)
             self._refresh_layer_status()
-            state_str = "已静音（显示原始动画）" if muted else "已启用（显示平滑过渡）"
-            self.txt_report.appendPlainText(f"\n[对比切换] {layer_name} -> {state_str}")
+            state_str = "已静音" if muted else "已启用"
+            self.txt_report.appendPlainText(f"\n[{layer_name}] {state_str}")
         except Exception as exc:
             self._handle_error("切换静音失败", exc)
 
@@ -866,8 +1079,8 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
             reply = QtWidgets.QMessageBox.question(
                 self,
                 "确认烘焙合并",
-                f"将动画层 '{layer_name}' 合并进 BaseAnimation 并删除该层？\n"
-                f"帧范围：{self.sp_start.value()} - {self.sp_end.value()}（支持单步 Ctrl+Z 撤回）",
+                f"将动画层 '{layer_name}' 合并到 BaseAnimation 并删除该层？\n"
+                f"帧范围：{self.sp_start.value()} - {self.sp_end.value()}",
                 yes_btn | no_btn,
                 no_btn,
             )
@@ -879,7 +1092,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
                 end_frame=self.sp_end.value(),
             )
             self._refresh_layer_status()
-            self.txt_report.appendPlainText(f"\n[烘焙合并完成] 已合并 {len(baked)} 条属性曲线并清理层 '{layer_name}'。")
+            self.txt_report.appendPlainText(f"\n[烘焙合并] 已合并 {len(baked)} 条属性并移除 '{layer_name}'。")
         except Exception as exc:
             self._handle_error("烘焙合并失败", exc)
 
@@ -889,7 +1102,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
             removed = maya_ops.delete_layer(layer_name)
             self._refresh_layer_status()
             if removed:
-                self.txt_report.appendPlainText(f"\n[已删除动画层] '{layer_name}' 已移除，原始动画已恢复。")
+                self.txt_report.appendPlainText(f"\n[已删除] '{layer_name}'")
         except Exception as exc:
             self._handle_error("删除动画层失败", exc)
 
@@ -914,6 +1127,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
             self.le_elbow.setText(str(info["elbow"]))
             self.le_wrist.setText(str(info["wrist"]))
             self.le_ik_ctrl.setText(str(info["ik_ctrl"]))
+            self.le_clavicle.setText(str(info["clavicle_ctrl"]))
             self._populate_stretch_attr_combos(
                 str(info["ik_ctrl"]),
                 preferred_up=str(info["stretch_up_attr"]),
@@ -922,24 +1136,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
             self.sp_start.setValue(int(info["start_frame"]))
             self.sp_end.setValue(int(info["end_frame"]))
             self._refresh_layer_status()
-
-            res, frames = maya_ops.analyze_stretch_smoothing(
-                target=self._collect_target(),
-                start_frame=int(info["start_frame"]),
-                end_frame=int(info["end_frame"]),
-                params=self._collect_params(),
-                layer_name=self._get_layer_name(),
-            )
-            self.txt_report.setPlainText(
-                "已生成带 stretch_up / stretch_low 的测试场景并自动填入！先播放看原版弹跳，再点「应用平滑」。\n\n"
-                + self._format_plain_report(
-                    "测试场景体检",
-                    res,
-                    frames,
-                    str(info["stretch_up_attr"]),
-                    str(info["stretch_low_attr"]),
-                )
-            )
+            self._on_analyze()
         except Exception as exc:
             self._handle_error("生成测试场景失败", exc)
 

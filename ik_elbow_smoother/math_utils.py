@@ -293,12 +293,21 @@ def gaussian_smooth_zero_phase(values: Sequence[float], sigma: float) -> List[fl
     return out
 
 
-def compute_boundary_fade(num_frames: int, fade_in: int, fade_out: int) -> List[float]:
-    """Compute per-frame [0, 1] boundary envelope using C2 smootherstep ramps."""
+def compute_boundary_fade(
+    num_frames: int,
+    fade_in: int,
+    fade_out: int,
+    lock_endpoints: bool = True,
+) -> List[float]:
+    """Compute per-frame [0, 1] boundary envelope using C2 smootherstep ramps.
+
+    When `lock_endpoints=True`, index 0 and index `num_frames - 1` are strictly forced
+    to 0.0 even when `fade_in` / `fade_out` is 0, preventing boundary & loop-seam drift.
+    """
     if num_frames <= 0:
         return []
     if num_frames == 1:
-        return [1.0]
+        return [0.0 if lock_endpoints else 1.0]
 
     fi = max(0, int(fade_in))
     fo = max(0, int(fade_out))
@@ -316,6 +325,10 @@ def compute_boundary_fade(num_frames: int, fade_in: int, fade_out: int) -> List[
         for k in range(fo):
             idx = num_frames - 1 - k
             weights[idx] *= smootherstep(0.0, float(fo), float(k))
+
+    if lock_endpoints:
+        weights[0] = 0.0
+        weights[-1] = 0.0
     return weights
 
 
@@ -409,8 +422,11 @@ class SmoothParams:
     smooth_start_ratio: float = 0.72  # Below this ratio, bent gestures stay untouched
     clavicle_share: float = 0.65      # Fraction of correction absorbed by clavicle
     max_clavicle_angle_deg: float = 12.0  # Soft max clavicle compensation angle (deg)
-    fade_in_frames: int = 0           # Boundary smootherstep ramp-in length
-    fade_out_frames: int = 0          # Boundary smootherstep ramp-out length
+    fade_in_frames: int = 3           # Boundary smootherstep ramp-in length
+    fade_out_frames: int = 3          # Boundary smootherstep ramp-out length
+    lock_boundary_frames: bool = True # Strictly keep start & end frame delta == 0.0
+    write_ik_translate: bool = True   # Allow writing IK wrist translation deltas
+    write_clavicle: bool = True       # Allow writing clavicle rotation deltas
     layer_weight: float = 1.0         # Weight applied to Additive AnimLayer [0, 1]
     key_mode: str = "sparse_adaptive" # "sparse_adaptive" | "existing_keys_only" | "every_frame"
     sparse_pos_tol: float = 0.08      # Sparse Hermite tolerance for IK translate (cm)
@@ -628,15 +644,21 @@ def solve_elbow_smoothing_sequence(
     ]
 
     # 6. Frame-range boundary smootherstep fade-in / fade-out
-    fade_weights = compute_boundary_fade(n, params.fade_in_frames, params.fade_out_frames)
+    fade_weights = compute_boundary_fade(
+        n,
+        params.fade_in_frames,
+        params.fade_out_frames,
+        lock_endpoints=params.lock_boundary_frames,
+    )
     target_distances = [
         d_raw + fw * (d_comb - d_raw)
         for d_raw, d_comb, fw in zip(raw_distances, combined_distances, fade_weights)
     ]
 
-    # 7. Per-frame clavicle compensation + residual IK wrist delta
+    # 7. Per-frame clavicle compensation + optional residual IK wrist delta
     use_clav = (
-        clavicle_positions is not None
+        params.write_clavicle
+        and clavicle_positions is not None
         and params.clavicle_share > 1e-6
         and params.max_clavicle_angle_deg > 1e-6
     )
@@ -669,7 +691,10 @@ def solve_elbow_smoothing_sequence(
         else:
             q_clav, ang_deg, p_sh_new = IDENTITY_QUAT, 0.0, p_sh
 
-        delta_ik = compute_ik_residual_delta(p_sh_new, p_tg, d_des)
+        if params.write_ik_translate:
+            delta_ik = compute_ik_residual_delta(p_sh_new, p_tg, d_des)
+        else:
+            delta_ik = (0.0, 0.0, 0.0)
         p_tg_new = vec_add(p_tg, delta_ik)
 
         clav_quats.append(q_clav)
@@ -967,6 +992,7 @@ def fit_sparse_hermite_vector_curve(
     mode: str = "sparse_adaptive",
     preferred_frames: Optional[Sequence[int]] = None,
     prefer_existing: bool = True,
+    lock_boundaries: bool = True,
 ) -> SparseCurveFit:
     """Compress a dense multi-channel delta curve into clean synchronized sparse keyframes.
 
@@ -1018,7 +1044,23 @@ def fit_sparse_hermite_vector_curve(
 
     if mode == "existing_keys_only":
         if len(pref_indices) >= 2:
-            return _build_result(pref_indices, used_fallback=False)
+            chosen_indices = list(pref_indices)
+            # When boundaries are locked to 0.0, insert endpoint anchors only if the
+            # first/last existing key is non-zero (prevents Maya flat extrapolation shift).
+            if lock_boundaries:
+                if (
+                    chosen_indices[0] != 0
+                    and all(abs(ch[0]) <= 1e-6 for ch in channels)
+                    and any(abs(ch[chosen_indices[0]]) > 1e-6 for ch in channels)
+                ):
+                    chosen_indices.insert(0, 0)
+                if (
+                    chosen_indices[-1] != n - 1
+                    and all(abs(ch[n - 1]) <= 1e-6 for ch in channels)
+                    and any(abs(ch[chosen_indices[-1]]) > 1e-6 for ch in channels)
+                ):
+                    chosen_indices.append(n - 1)
+            return _build_result(chosen_indices, used_fallback=False)
         # Fallback if target controller has no existing keyframes (e.g. static pinned hand)
         mode = "sparse_adaptive"
         used_fallback = True
@@ -1140,12 +1182,16 @@ class StretchSmoothParams:
 
     cushion_strength: float = 55.0      # 0..100%: softness entering/leaving straight elbow
     smooth_strength: float = 50.0       # 0..100%: anti-pumping zero-phase smoothing
-    max_stretch_pct: float = 3.0        # 0.5..15%: max allowed micro-stretch percentage
-    fade_in_frames: int = 0             # boundary smootherstep fade-in frames
-    fade_out_frames: int = 0            # boundary smootherstep fade-out frames
+    max_stretch_pct: float = 3.5        # 0.5..15%: max allowed micro-stretch percentage
+    fade_in_frames: int = 3             # boundary smootherstep fade-in frames
+    fade_out_frames: int = 3            # boundary smootherstep fade-out frames
+    lock_boundary_frames: bool = True   # strictly keep start & end frame delta == 0.0
+    clavicle_share: float = 0.0         # 0..1 fraction of correction absorbed by clavicle first
+    max_clavicle_angle_deg: float = 0.0 # soft max clavicle compensation angle (deg)
     layer_weight: float = 1.0           # Additive AnimLayer overall blend [0, 1]
     key_mode: str = "sparse_adaptive"   # "sparse_adaptive" | "existing_keys_only" | "every_frame"
     sparse_tol_pct: float = 0.12        # sparse Hermite fit tolerance (% of rest bone length)
+    sparse_rot_tol: float = 0.25        # sparse Hermite tolerance for clavicle rotate (deg)
     prefer_existing_keys: bool = True   # snap sparse keys to existing keyframes when close
 
 
@@ -1173,6 +1219,11 @@ class StretchSolveResult:
     after_max_pop_deg: float
     before_rms_pop_deg: float
     after_rms_pop_deg: float
+    clavicle_world_quats: List[Quat] = field(default_factory=list)
+    clavicle_angles_deg: List[float] = field(default_factory=list)
+    predicted_shoulder_positions: List[Vec3] = field(default_factory=list)
+    desired_distances_faded: List[float] = field(default_factory=list)
+    max_clavicle_angle_deg: float = 0.0
 
 
 def format_frame_ranges(frames: Sequence[int], max_groups: int = 6) -> str:
@@ -1216,18 +1267,21 @@ def solve_stretch_cushion_sequence(
     wrist_positions: Sequence[Vec3],
     target_positions: Sequence[Vec3],
     params: StretchSmoothParams,
+    clavicle_positions: Optional[Sequence[Vec3]] = None,
 ) -> StretchSolveResult:
-    """Solve proportional Stretch Up / Stretch Low deltas to eliminate IK elbow pop & pumping.
+    """Solve proportional Stretch Up / Stretch Low deltas (optionally preceded by clavicle swing).
 
-    Never alters shoulder or IK wrist positions: keeps hand 100% locked in place while
-    adding an invisible, C-infinity soft-capped micro-stretch cushion in the near-straight
-    transition zone so entering/exiting straightness is silky-smooth with zero snap.
+    Never alters IK wrist positions: keeps hand 100% locked in place while adding either:
+    - pure invisible soft-capped micro-stretch (when `clavicle_positions` is None or share == 0), OR
+    - clavicle spherical swing first + residual micro-stretch for the leftover deficit.
     """
     n = len(shoulder_positions)
     if n == 0:
         raise ValueError("采样帧序列为空。")
     if not (len(elbow_positions) == n and len(wrist_positions) == n and len(target_positions) == n):
         raise ValueError("采样骨骼与控制器坐标数量不一致。")
+    if clavicle_positions is not None and len(clavicle_positions) != n:
+        raise ValueError("clavicle_positions length must match frame count.")
 
     l1_list = [vec_dist(s, e) for s, e in zip(shoulder_positions, elbow_positions)]
     l2_list = [vec_dist(e, w) for e, w in zip(elbow_positions, wrist_positions)]
@@ -1304,34 +1358,89 @@ def solve_stretch_cushion_sequence(
     else:
         desired_ratios = list(knee_ratios)
 
-    # 3. Exact non-negative micro-stretch fraction -> fade -> C2 soft upper cap
-    raw_fracs = [
-        max(0.0, (r_raw / max(0.1, r_des)) - 1.0)
-        for r_raw, r_des in zip(raw_ratios, desired_ratios)
-    ]
-    fade_weights = compute_boundary_fade(n, params.fade_in_frames, params.fade_out_frames)
+    # 3. Apply boundary fade BEFORE splitting between clavicle swing and residual micro-stretch
+    # so start/end frames (fw == 0.0) guarantee strictly zero clavicle angle AND zero stretch.
+    fade_weights = compute_boundary_fade(
+        n,
+        params.fade_in_frames,
+        params.fade_out_frames,
+        lock_endpoints=params.lock_boundary_frames,
+    )
+    use_clav = (
+        clavicle_positions is not None
+        and params.clavicle_share > 1e-6
+        and params.max_clavicle_angle_deg > 1e-6
+    )
+
     cap_knee = 0.80 * max_frac
     cap_headroom = max(1e-6, max_frac - cap_knee)
 
+    clav_quats: List[Quat] = []
+    clav_angles: List[float] = []
+    pred_shoulders: List[Vec3] = []
+    desired_dists_faded: List[float] = []
     final_fracs: List[float] = []
-    for frac, fw in zip(raw_fracs, fade_weights):
-        val = frac * fw
-        if val <= 1e-6:
-            final_fracs.append(0.0)
-        elif val <= cap_knee:
-            final_fracs.append(val)
-        else:
-            final_fracs.append(cap_knee + cap_headroom * math.tanh((val - cap_knee) / cap_headroom))
-
-    delta_l1_cm = [l1_list[i] * final_fracs[i] for i in range(n)]
-    delta_l2_cm = [l2_list[i] * final_fracs[i] for i in range(n)]
 
     lw = clamp(params.layer_weight, 0.0, 1.0)
     after_angles: List[float] = []
+    max_clav_angle = 0.0
+
     for i in range(n):
-        l1_new = l1_list[i] + lw * delta_l1_cm[i]
-        l2_new = l2_list[i] + lw * delta_l2_cm[i]
-        after_angles.append(math.degrees(law_of_cosines_elbow_angle(l1_new, l2_new, dists[i])))
+        fw = fade_weights[i]
+        d_cur = dists[i]
+        lsum = l_sums[i]
+        r_raw = raw_ratios[i]
+        r_des = desired_ratios[i]
+
+        r_target = r_raw + fw * (r_des - r_raw)
+        d_target = r_target * lsum
+        desired_dists_faded.append(d_target)
+
+        if use_clav and clavicle_positions is not None:
+            q_clav, ang_deg, p_sh_new = solve_clavicle_swing(
+                clav_pos=clavicle_positions[i],
+                shoulder_pos=shoulder_positions[i],
+                target_pos=target_positions[i],
+                current_dist=d_cur,
+                target_dist=d_target,
+                clavicle_share=params.clavicle_share,
+                max_angle_deg=params.max_clavicle_angle_deg,
+            )
+            d_after_clav = vec_dist(p_sh_new, target_positions[i])
+            r_after_clav = d_after_clav / lsum
+            raw_frac = max(0.0, (r_after_clav / max(0.1, r_target)) - 1.0) if fw > 1e-6 else 0.0
+        else:
+            q_clav, ang_deg, p_sh_new = IDENTITY_QUAT, 0.0, shoulder_positions[i]
+            raw_frac = max(0.0, (r_raw / max(0.1, r_target)) - 1.0) if fw > 1e-6 else 0.0
+            d_after_clav = d_cur
+
+        if raw_frac <= 1e-6:
+            frac = 0.0
+        elif raw_frac <= cap_knee:
+            frac = raw_frac
+        else:
+            frac = cap_knee + cap_headroom * math.tanh((raw_frac - cap_knee) / cap_headroom)
+
+        clav_quats.append(q_clav)
+        clav_angles.append(ang_deg)
+        pred_shoulders.append(p_sh_new)
+        final_fracs.append(frac)
+        if ang_deg > max_clav_angle:
+            max_clav_angle = ang_deg
+
+        # Evaluate blended shoulder + stretched bone lengths for accurate UI preview metrics
+        p_sh_eval = (
+            vec_add(shoulder_positions[i], vec_scale(vec_sub(p_sh_new, shoulder_positions[i]), lw))
+            if lw < 1.0 - 1e-6
+            else p_sh_new
+        )
+        d_eval = vec_dist(p_sh_eval, target_positions[i])
+        l1_new = l1_list[i] * (1.0 + lw * frac)
+        l2_new = l2_list[i] * (1.0 + lw * frac)
+        after_angles.append(math.degrees(law_of_cosines_elbow_angle(l1_new, l2_new, d_eval)))
+
+    delta_l1_cm = [l1_list[i] * final_fracs[i] for i in range(n)]
+    delta_l2_cm = [l2_list[i] * final_fracs[i] for i in range(n)]
 
     straight_thresh = 172.0
     straight_indices = [i for i, ang in enumerate(before_angles) if ang >= straight_thresh]
@@ -1363,4 +1472,9 @@ def solve_stretch_cushion_sequence(
         after_max_pop_deg=a_pop,
         before_rms_pop_deg=b_rms,
         after_rms_pop_deg=a_rms,
+        clavicle_world_quats=clav_quats,
+        clavicle_angles_deg=clav_angles,
+        predicted_shoulder_positions=pred_shoulders,
+        desired_distances_faded=desired_dists_faded,
+        max_clavicle_angle_deg=max_clav_angle * lw,
     )

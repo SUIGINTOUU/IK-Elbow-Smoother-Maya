@@ -116,7 +116,7 @@ def install(open_ui: bool = True, show_dialog: bool = True) -> dict:
 
     # Step 4: Verify live import & optionally show UI
     import ik_elbow_smoother
-    version = getattr(ik_elbow_smoother, "__version__", "1.1.0")
+    version = getattr(ik_elbow_smoother, "__version__", "1.3.0")
     if open_ui and not cmds.about(batch=True):
         ik_elbow_smoother.show_ui()
 

@@ -84,6 +84,8 @@ def create_drag_test_scene(
     cmds.setAttr(f"{clav_offset}.translate", 4.0, 4.0, 0.0)
     clavicle_ctrl = _create_ctrl_box("clavicle_ctrl", size=6.0, color_index=6)  # blue
     cmds.parent(clavicle_ctrl, clav_offset)
+    cmds.setAttr(f"{clavicle_ctrl}.translate", 0.0, 0.0, 0.0)
+    cmds.setAttr(f"{clavicle_ctrl}.rotate", 0.0, 0.0, 0.0)
     cmds.setAttr(f"{clavicle_ctrl}.rotateOrder", 2)  # ZXY
 
     # 3. Clavicle joint + 3-joint IK arm (L1 = 28 cm, L2 = 26 cm, L_max = 54 cm, Stretchy = 0)
