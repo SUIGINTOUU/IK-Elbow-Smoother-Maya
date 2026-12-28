@@ -78,8 +78,18 @@ class StretchRigTarget:
     wrist: str
     ik_ctrl: str
     stretch_up_attr: str
-    stretch_low_attr: str
+    stretch_low_attr: str = ""
     clavicle_ctrl: Optional[str] = None
+
+    @property
+    def is_single_attr(self) -> bool:
+        up = (self.stretch_up_attr or "").strip()
+        low = (self.stretch_low_attr or "").strip()
+        return (not up) or (not low) or (up == low)
+
+    @property
+    def primary_attr(self) -> str:
+        return (self.stretch_up_attr or self.stretch_low_attr or "").strip()
 
 
 @dataclass
@@ -124,47 +134,90 @@ def list_writable_custom_numeric_attrs(node: str) -> List[str]:
 
 
 def detect_stretch_attrs(ik_ctrl: str) -> Tuple[Optional[str], Optional[str]]:
-    """Auto-detect upper/lower arm stretch custom attributes (e.g. stretch_up, stretch_low)."""
+    """Auto-detect upper/lower (or single unified) arm stretch custom attributes.
+
+    Recognizes common naming conventions: stretch_up/low, stretchy, length1/length2,
+    len1/len2, armLength, upperLen/lowerLen, etc. Falls back to `(single_attr, None)`
+    when only a unified stretch attribute exists.
+    """
     attrs = list_writable_custom_numeric_attrs(ik_ctrl)
     if not attrs:
         return None, None
 
     up_scores: List[Tuple[int, str]] = []
     low_scores: List[Tuple[int, str]] = []
+    single_scores: List[Tuple[int, str]] = []
 
     for attr in attrs:
         low = attr.lower()
         tokens = set(re.split(r"[_\-\s\.]+", low))
-        is_stretch_like = any(k in low for k in ("stretch", "len", "length", "scale", "arm"))
+        is_stretch_like = any(
+            k in low
+            for k in (
+                "stretch", "stretchy", "length", "armlen", "leglen",
+                "scale", "len1", "len2", "uplen", "lowlen",
+            )
+        ) or ("len" in tokens)
         if not is_stretch_like:
             continue
 
-        # Upper arm score
-        u_sc = 0
-        if "stretch" in low:
-            u_sc += 30
-        if "up" in tokens or "upper" in low or "top" in tokens or "bicep" in low or low.endswith("up"):
-            u_sc += 50
-        if "low" in low or "lower" in low or "fore" in low or "bot" in low:
-            u_sc -= 80
+        is_up_token = (
+            "up" in tokens
+            or "upper" in low
+            or "top" in tokens
+            or "bicep" in low
+            or "thigh" in low
+            or "hip" in tokens
+            or "1" in tokens
+            or low.endswith("up")
+            or low.endswith("len1")
+            or low.endswith("length1")
+        )
+        is_low_token = (
+            "low" in tokens
+            or "lower" in low
+            or "fore" in low
+            or "bot" in low
+            or "shin" in low
+            or "calf" in low
+            or "knee" in low
+            or "2" in tokens
+            or low.endswith("low")
+            or low.endswith("dn")
+            or low.endswith("down")
+            or low.endswith("len2")
+            or low.endswith("length2")
+        )
+
+        # Base keyword score
+        base = 30 if ("stretch" in low or "stretchy" in low) else 20
+        if "length" in low or "armlen" in low or "leglen" in low:
+            base += 10
+
+        u_sc = base + (50 if is_up_token else 0) - (80 if is_low_token else 0)
+        l_sc = base + (50 if is_low_token else 0) - (80 if is_up_token else 0)
         if u_sc >= 50:
             up_scores.append((u_sc, attr))
-
-        # Lower arm score
-        l_sc = 0
-        if "stretch" in low:
-            l_sc += 30
-        if "low" in tokens or "lower" in low or "fore" in low or "bot" in low or low.endswith("low") or low.endswith("dn") or low.endswith("down"):
-            l_sc += 50
-        if "up" in tokens or "upper" in low or "top" in tokens:
-            l_sc -= 80
         if l_sc >= 50:
             low_scores.append((l_sc, attr))
+
+        # Unified single-channel candidate (skip binary 0/1 auto-stretch toggle named exactly "stretch"?)
+        # Keep as fallback only if no up/low pair exists (and prefer non-boolean double/float).
+        if not is_up_token and not is_low_token:
+            s_sc = base
+            if "armlength" in low or "armlen" in low or "leglength" in low or "leglen" in low or "length" in low:
+                s_sc += 25
+            elif "stretchy" in low or "stretch" in low:
+                s_sc += 15
+            single_scores.append((s_sc, attr))
 
     up_attr = max(up_scores, key=lambda x: x[0])[1] if up_scores else None
     low_attr = max(low_scores, key=lambda x: x[0])[1] if low_scores else None
     if up_attr and low_attr and up_attr == low_attr:
         low_attr = None
+    if not up_attr and not low_attr and single_scores:
+        best_single = max(single_scores, key=lambda x: x[0])[1]
+        return best_single, None
     return up_attr, low_attr
 
 
@@ -475,7 +528,7 @@ def _find_upstream_ik_ctrl_from_handle(ik_handle: str, exclude_nodes: Set[str], 
                 has_crv = bool(cmds.listRelatives(cur, shapes=True, type="nurbsCurve"))
                 if has_crv:
                     leaf = _short_name(cur).lower()
-                    bonus = -10 if ("ik" in leaf or "hand" in leaf or "wrist" in leaf) else 0
+                    bonus = -10 if any(k in leaf for k in ("ik", "hand", "wrist", "foot", "ankle", "leg")) else 0
                     found.append((depth + bonus, depth, _short_name(cur)))
 
         if depth == max_depth:
@@ -646,17 +699,30 @@ def inspect_ctrl_constraint_note(ik_ctrl: str) -> str:
     return "手腕通道自由可写"
 
 
-def auto_detect_arm_rig(selected: Optional[Sequence[str]] = None) -> Dict[str, object]:
-    """Universal graph-based auto-detection of Shoulder/Elbow/Wrist/IK Ctrl/Clavicle.
+def _is_leg_chain(
+    shoulder: str,
+    elbow: str,
+    wrist: str,
+    ik_ctrl: Optional[str] = None,
+) -> bool:
+    """Return True when the detected 2-bone IK chain looks like a leg (hip-knee-ankle/foot)."""
+    leg_keys = ("hip", "thigh", "upleg", "leg", "knee", "shin", "calf", "ankle", "foot", "toe", "ball")
+    arm_keys = ("arm", "shoulder", "elbow", "forearm", "wrist", "hand", "clav", "collar")
+    leg_hits = 0
+    arm_hits = 0
+    for name in (shoulder, elbow, wrist, ik_ctrl or ""):
+        if not name:
+            continue
+        leaf = _short_name(name).split(":")[-1].lower()
+        if any(k in leaf for k in leg_keys):
+            leg_hits += 1
+        if any(k in leaf for k in arm_keys):
+            arm_hits += 1
+    return leg_hits > 0 and leg_hits >= arm_hits
 
-    Supported selections:
-    - 1 IK wrist controller (e.g. TrapMan01:rt_hand_ik_ctrl, ADV IKArm_L, HumanIK effector):
-      walks downstream to find its 2-bone ikRPsolver handle -> extracts exact 3 joints ->
-      walks upstream from shoulder to find primary clavicle controller.
-    - 1 ikHandle directly: extracts 3 joints + upstream IK ctrl + upstream clavicle ctrl.
-    - 1 shoulder joint: walks child joints + checks connected ikRPsolver handle.
-    - 3~5 nodes selected in order: [shoulder, elbow, wrist(, ik_ctrl, clavicle_ctrl)].
-    """
+
+def auto_detect_arm_rig(selected: Optional[Sequence[str]] = None) -> Dict[str, object]:
+    """Universal graph-based auto-detection of Arm or Leg 2-bone IK chains."""
     nodes = list(selected) if selected is not None else get_selected_nodes()
     result: Dict[str, object] = {}
     notes: List[str] = []
@@ -675,12 +741,16 @@ def auto_detect_arm_rig(selected: Optional[Sequence[str]] = None) -> Dict[str, o
                 result["stretch_up_attr"] = up_a
             if low_a:
                 result["stretch_low_attr"] = low_a
+        is_leg = _is_leg_chain(nodes[0], nodes[1], nodes[2], str(result.get("ik_ctrl") or ""))
+        result["limb_type"] = "leg" if is_leg else "arm"
         if len(nodes) >= 5:
             result["clavicle_ctrl"] = nodes[4]
-        else:
+        elif not is_leg:
             clav = _find_upstream_clavicle_ctrl(nodes[0], nodes[1], nodes[2], result.get("ik_ctrl"))  # type: ignore[arg-type]
             if clav:
                 result["clavicle_ctrl"] = clav
+        else:
+            notes.append("已识别腿部 IK（髋-膝-踝，无锁骨联动），建议使用拉伸或 IK 位移模式")
         if result.get("ik_ctrl"):
             notes.append(inspect_ctrl_constraint_note(str(result["ik_ctrl"])))
         result["notes"] = notes
@@ -704,16 +774,21 @@ def auto_detect_arm_rig(selected: Optional[Sequence[str]] = None) -> Dict[str, o
                     result["stretch_up_attr"] = up_a
                 if low_a:
                     result["stretch_low_attr"] = low_a
-            clav = _find_upstream_clavicle_ctrl(sh, el, wr, ik_c)
-            if clav:
-                result["clavicle_ctrl"] = clav
+            is_leg = _is_leg_chain(sh, el, wr, ik_c)
+            result["limb_type"] = "leg" if is_leg else "arm"
+            if not is_leg:
+                clav = _find_upstream_clavicle_ctrl(sh, el, wr, ik_c)
+                if clav:
+                    result["clavicle_ctrl"] = clav
+            else:
+                notes.append("已识别腿部 IK（髋-膝-踝，无锁骨联动），建议使用拉伸或 IK 位移模式")
             notes.append(f"由 IK 手柄 {_short_name(sel_node)} 自动解析三节只读骨骼")
             if result.get("stretch_up_attr") and result.get("stretch_low_attr"):
                 notes.append(f"已识别拉伸属性: {result['stretch_up_attr']} / {result['stretch_low_attr']}")
             result["notes"] = notes
             return result
 
-    # Case B: User selected an IK Wrist Controller (most common workflow!)
+    # Case B: User selected an IK Wrist / Foot Controller (most common workflow!)
     downstream_hit = _find_downstream_rp_ik_handle(sel_node)
     if downstream_hit is not None:
         ikh, sh, el, wr = downstream_hit
@@ -727,18 +802,25 @@ def auto_detect_arm_rig(selected: Optional[Sequence[str]] = None) -> Dict[str, o
             result["stretch_up_attr"] = up_a
         if low_a:
             result["stretch_low_attr"] = low_a
-        clav = _find_upstream_clavicle_ctrl(sh, el, wr, sel_node)
-        if clav:
-            result["clavicle_ctrl"] = clav
+        is_leg = _is_leg_chain(sh, el, wr, sel_node)
+        result["limb_type"] = "leg" if is_leg else "arm"
+        if not is_leg:
+            clav = _find_upstream_clavicle_ctrl(sh, el, wr, sel_node)
+            if clav:
+                result["clavicle_ctrl"] = clav
+        else:
+            notes.append("已识别腿部 IK（髋-膝-踝，无锁骨联动），建议使用拉伸或 IK 位移模式")
         if up_a and low_a:
             notes.append(f"已识别拉伸属性: {up_a} / {low_a}（零改动 IK 位移/旋转/缩放，不动骨骼）")
+        elif up_a:
+            notes.append(f"已识别单通道拉伸属性: {up_a}")
         else:
-            notes.append("未在控制器上自动发现上/下臂拉伸属性，可在下方下拉框手动指定")
+            notes.append("未在控制器上自动发现拉伸属性，可在下方下拉框手动指定")
         notes.append(f"通过 {ikh} 自动识别 3 节只读测距骨骼")
         result["notes"] = notes
         return result
 
-    # Case C: User selected a shoulder joint directly
+    # Case C: User selected a shoulder/hip joint directly
     if sel_type == "joint":
         sh = sel_node
         result["shoulder"] = sh
@@ -759,11 +841,21 @@ def auto_detect_arm_rig(selected: Optional[Sequence[str]] = None) -> Dict[str, o
                         )
                         if ik_c:
                             result["ik_ctrl"] = ik_c
+                            up_a, low_a = detect_stretch_attrs(ik_c)
+                            if up_a:
+                                result["stretch_up_attr"] = up_a
+                            if low_a:
+                                result["stretch_low_attr"] = low_a
                             notes.append(inspect_ctrl_constraint_note(ik_c))
                         break
-                clav = _find_upstream_clavicle_ctrl(sh, el, wr, result.get("ik_ctrl"))  # type: ignore[arg-type]
-                if clav:
-                    result["clavicle_ctrl"] = clav
+                is_leg = _is_leg_chain(sh, el, wr, str(result.get("ik_ctrl") or ""))
+                result["limb_type"] = "leg" if is_leg else "arm"
+                if not is_leg:
+                    clav = _find_upstream_clavicle_ctrl(sh, el, wr, result.get("ik_ctrl"))  # type: ignore[arg-type]
+                    if clav:
+                        result["clavicle_ctrl"] = clav
+                else:
+                    notes.append("已识别腿部 IK（髋-膝-踝，无锁骨联动），建议使用拉伸或 IK 位移模式")
         result["notes"] = notes
     return result
 
@@ -1318,6 +1410,21 @@ def _find_layer_anim_curves(
     return found
 
 
+def _merge_preferred_frames(
+    existing_keys: Sequence[int],
+    protected_frames: Sequence[int],
+    start_f: int,
+    end_f: int,
+) -> List[int]:
+    """Merge existing animator keys and user protected frames within [start_f, end_f]."""
+    merged = {int(f) for f in existing_keys if start_f <= int(f) <= end_f}
+    for f in protected_frames:
+        fi = int(f)
+        if start_f <= fi <= end_f:
+            merged.add(fi)
+    return sorted(merged)
+
+
 def _write_fitted_delta_curves(
     layer_name: str,
     node: str,
@@ -1329,12 +1436,15 @@ def _write_fitted_delta_curves(
     preferred_frames: Optional[Sequence[int]] = None,
     prefer_existing: bool = True,
     lock_boundaries: bool = True,
+    range_start: Optional[int] = None,
+    range_end: Optional[int] = None,
+    loop_mode: bool = False,
 ) -> Tuple[List[str], Optional[math_utils.SparseCurveFit]]:
     """Add `attrs` to `layer_name` and write sparse-fitted (or dense) delta curves cleanly.
 
-    For sparse modes (`sparse_adaptive`, `existing_keys_only`), applies exact non-weighted
-    cubic Hermite tangents (`inAngle`/`outAngle` in deg = atan(slope_per_frame)) without
-    calling `filterCurve`, keeping Graph Editor clean and artist-editable.
+    Preserves all keyframes strictly OUTSIDE `[range_start, range_end]` so multi-segment
+    edits on the same arm/layer never overwrite earlier segments. Handles both degree and
+    radian Maya angular units when converting tangent slopes to `inAngle`/`outAngle`.
     """
     writable = get_writable_attrs(node, attrs)
     skipped = [a for a in attrs if a not in writable]
@@ -1359,10 +1469,16 @@ def _write_fitted_delta_curves(
     if not fit.key_frames:
         return [], fit
 
+    r_start = int(frames[0]) if range_start is None else int(round(range_start))
+    r_end = int(frames[-1]) if range_end is None else int(round(range_end))
+    new_time_set = {int(round(t)) for t in fit.key_frames}
+    use_rad_tangents = (cmds.currentUnit(q=True, angle=True) == "rad")
+
     for attr in active_attrs:
         cmds.animLayer(layer_name, e=True, attribute=f"{node}.{attr}")
 
     first_f = fit.key_frames[0]
+    last_f = fit.key_frames[-1]
     cmds.setKeyframe(node, attribute=active_attrs, time=first_f, animLayer=layer_name)
     curve_map = _find_layer_anim_curves(layer_name, node, active_attrs)
 
@@ -1378,25 +1494,12 @@ def _write_fitted_delta_curves(
         out_angs = fit.out_angles_per_channel[ch_idx]
         locks = fit.locks_per_channel[ch_idx]
 
-        # Write first key BEFORE cutting stale keys so Maya never auto-deletes `crv`
-        cmds.setKeyframe(
-            crv,
-            time=(first_f, first_f),
-            value=float(vals[0]),
-            inTangentType="auto",
-            outTangentType="auto",
-        )
         existing_times = cmds.keyframe(crv, q=True, timeChange=True) or []
-        stale_times = [t for t in existing_times if abs(t - first_f) > 1e-4]
-        if stale_times:
-            lo_t = min(stale_times)
-            hi_t = max(stale_times)
-            if lo_t < first_f - 1e-4:
-                cmds.cutKey(crv, time=(lo_t - 1.0, first_f - 1e-3), clear=True)
-            if hi_t > first_f + 1e-4:
-                cmds.cutKey(crv, time=(first_f + 1e-3, hi_t + 1.0), clear=True)
+        has_before = any(t < r_start - 1e-3 for t in existing_times)
+        has_after = any(t > r_end + 1e-3 for t in existing_times)
 
-        for f, v in zip(fit.key_frames[1:], vals[1:]):
+        # Write ALL new keyframes FIRST so Maya never auto-deletes `crv` during cleanup
+        for f, v in zip(fit.key_frames, vals):
             cmds.setKeyframe(
                 crv,
                 time=(f, f),
@@ -1405,23 +1508,101 @@ def _write_fitted_delta_curves(
                 outTangentType="auto",
             )
 
+        # Cut ONLY stale keys strictly INSIDE [r_start, r_end] that are not in new_time_set.
+        # Keys strictly outside [r_start, r_end] and their tangents remain 100% untouched.
+        stale_in_range = [
+            t for t in existing_times
+            if (r_start - 1e-3 <= t <= r_end + 1e-3) and (int(round(t)) not in new_time_set)
+        ]
+        for st in stale_in_range:
+            cmds.cutKey(crv, time=(st - 1e-3, st + 1e-3), clear=True)
+
         if use_custom_tangents:
             cmds.keyTangent(crv, e=True, weightedTangents=False)
-            for f, ia, oa, lk in zip(fit.key_frames, in_angs, out_angs, locks):
+            loop_seam_ang: Optional[float] = None
+            if loop_mode and len(fit.key_frames) >= 2 and abs(vals[0] - vals[-1]) <= 1e-4:
+                loop_seam_ang = 0.5 * (float(out_angs[0]) + float(in_angs[-1]))
+            for idx_k, (f, ia, oa, lk) in enumerate(zip(fit.key_frames, in_angs, out_angs, locks)):
+                ia_deg = float(ia)
+                oa_deg = float(oa)
+                lk_flag = bool(lk)
+
+                if loop_seam_ang is not None and (idx_k == 0 or idx_k == len(fit.key_frames) - 1):
+                    ia_deg = loop_seam_ang
+                    oa_deg = loop_seam_ang
+                    lk_flag = True
+                # Flatten outer tangent handles at zero-locked boundaries so adjacent segments
+                # outside [r_start, r_end] never suffer Hermite overshoot/bulge.
+                elif not loop_mode and lock_boundaries:
+                    if idx_k == 0 and abs(vals[0]) <= 1e-6 and (has_before or abs(ia_deg) > 1e-4):
+                        if abs(oa_deg) > 1e-4:
+                            ia_deg = 0.0
+                            lk_flag = False
+                    if idx_k == len(fit.key_frames) - 1 and abs(vals[-1]) <= 1e-6 and (has_after or abs(oa_deg) > 1e-4):
+                        if abs(ia_deg) > 1e-4:
+                            oa_deg = 0.0
+                            lk_flag = False
+
+                ia_val = math.radians(ia_deg) if use_rad_tangents else ia_deg
+                oa_val = math.radians(oa_deg) if use_rad_tangents else oa_deg
                 cmds.keyTangent(
                     crv,
                     e=True,
                     time=(f, f),
                     lock=False,
-                    inAngle=float(ia),
-                    outAngle=float(oa),
+                    inAngle=ia_val,
+                    outAngle=oa_val,
                 )
-                if lk:
+                if lk_flag:
                     cmds.keyTangent(crv, e=True, time=(f, f), lock=True)
+        elif not loop_mode and lock_boundaries:
+            # Even in every_frame mode, flatten outer handles toward outside segments if 0.0
+            if abs(vals[0]) <= 1e-6 and has_before:
+                cmds.keyTangent(crv, e=True, time=(first_f, first_f), lock=False, inAngle=0.0)
+            if abs(vals[-1]) <= 1e-6 and has_after:
+                cmds.keyTangent(crv, e=True, time=(last_f, last_f), lock=False, outAngle=0.0)
 
         written.append(attr)
 
     return written, fit
+
+
+def _clear_stale_clavicle_curves(
+    layer_name: str,
+    shoulder: str,
+    ik_ctrl: str,
+    explicit_clav: Optional[str] = None,
+) -> None:
+    """Zero clavicle rotation curves belonging to THIS arm on `layer_name` (never touches opposite arm)."""
+    if not layer_exists(layer_name):
+        return
+    if explicit_clav and cmds.objExists(explicit_clav):
+        _zero_node_layer_curves(layer_name, explicit_clav, _ROTATE_ATTRS)
+        return
+
+    # Fallback: match upstream clavicle node via topology OR same-namespace+same-side clavicle name
+    arm_ns = _extract_namespace(ik_ctrl or shoulder)
+    arm_side = _extract_side_token(ik_ctrl or shoulder) or _extract_side_token(shoulder)
+    blend_nodes = cmds.animLayer(layer_name, q=True, blendNodes=True) or []
+    matched_nodes: Set[str] = set()
+    for bn in blend_nodes:
+        if cmds.nodeType(bn) != "animBlendNodeAdditiveRotation":
+            continue
+        dst = _trace_blend_destination_plug(bn, "outputX") or _trace_blend_destination_plug(bn, "output")
+        if not dst:
+            continue
+        dst_node = dst.split(".")[0]
+        leaf = _short_name(dst_node).split(":")[-1].lower()
+        if not any(k in leaf for k in ("clav", "collar", "scap")):
+            continue
+        if _extract_namespace(dst_node) != arm_ns:
+            continue
+        dst_side = _extract_side_token(dst_node)
+        if arm_side and dst_side and dst_side != arm_side:
+            continue
+        matched_nodes.add(dst_node)
+    for node in matched_nodes:
+        _zero_node_layer_curves(layer_name, node, _ROTATE_ATTRS)
 
 
 def _zero_node_layer_curves(layer_name: str, node: str, attrs: Sequence[str]) -> None:
@@ -1462,6 +1643,7 @@ def analyze_arm_animation(
         target_positions=sampled.target_positions,
         params=params,
         clavicle_positions=sampled.clavicle_positions,
+        frames=sampled.frames,
     )
 
 
@@ -1472,6 +1654,8 @@ def apply_elbow_smoothing(
     params: math_utils.SmoothParams,
     layer_name: str = DEFAULT_LAYER_NAME,
     clear_stretch_attrs: Optional[Sequence[str]] = None,
+    clear_clavicle_ctrl: Optional[str] = None,
+    resample_shoulder: bool = True,
 ) -> ApplySummary:
     """Solve & apply IK elbow smoothing non-destructively to an Additive AnimLayer.
 
@@ -1500,6 +1684,7 @@ def apply_elbow_smoothing(
         target_positions=sampled.target_positions,
         params=params,
         clavicle_positions=sampled.clavicle_positions,
+        frames=sampled.frames,
     )
 
     n = len(sampled.frames)
@@ -1589,19 +1774,30 @@ def apply_elbow_smoothing(
 
     # Collect animator's existing keyframe timestamps BEFORE modifying target layer
     ik_existing_keys = (
-        collect_existing_key_frames(
-            nodes.ik_ctrl, _TRANSLATE_ATTRS, sampled.frames[0], sampled.frames[-1], exclude_layer=layer_name
+        _merge_preferred_frames(
+            collect_existing_key_frames(
+                nodes.ik_ctrl, _TRANSLATE_ATTRS, sampled.frames[0], sampled.frames[-1], exclude_layer=layer_name
+            ),
+            params.protected_frames,
+            sampled.frames[0],
+            sampled.frames[-1],
         )
         if params.write_ik_translate
         else []
     )
     clav_existing_keys = (
-        collect_existing_key_frames(
-            nodes.clavicle_ctrl, _ROTATE_ATTRS, sampled.frames[0], sampled.frames[-1], exclude_layer=layer_name
+        _merge_preferred_frames(
+            collect_existing_key_frames(
+                nodes.clavicle_ctrl, _ROTATE_ATTRS, sampled.frames[0], sampled.frames[-1], exclude_layer=layer_name
+            ),
+            params.protected_frames,
+            sampled.frames[0],
+            sampled.frames[-1],
         )
         if use_clav_write and nodes.clavicle_ctrl
         else []
     )
+    eff_lock_bounds = bool(params.lock_boundary_frames and not params.loop_mode)
 
     # Step 3: Atomic Undo-protected write to Additive AnimLayer (sparse or dense)
     orig_time = cmds.currentTime(q=True)
@@ -1614,28 +1810,6 @@ def apply_elbow_smoothing(
         # Clear stale stretch curves from previous Stretch-mode runs on this same layer
         if clear_stretch_attrs:
             _zero_node_layer_curves(target_layer, nodes.ik_ctrl, clear_stretch_attrs)
-
-        keyed_ik: List[str] = []
-        if params.write_ik_translate:
-            keyed_ik, ik_fit = _write_fitted_delta_curves(
-                layer_name=target_layer,
-                node=nodes.ik_ctrl,
-                attrs=_TRANSLATE_ATTRS,
-                frames=sampled.frames,
-                dense_values_per_attr={
-                    "translateX": ik_tx,
-                    "translateY": ik_ty,
-                    "translateZ": ik_tz,
-                },
-                key_mode=params.key_mode,
-                tolerance=params.sparse_pos_tol,
-                preferred_frames=ik_existing_keys,
-                prefer_existing=params.prefer_existing_keys,
-                lock_boundaries=params.lock_boundary_frames,
-            )
-        else:
-            # Pure clavicle-rotation mode: zero any stale IK translate curves on this layer
-            _zero_node_layer_curves(target_layer, nodes.ik_ctrl, _TRANSLATE_ATTRS)
 
         keyed_clav: List[str] = []
         if use_clav_write and nodes.clavicle_ctrl:
@@ -1653,11 +1827,57 @@ def apply_elbow_smoothing(
                 tolerance=params.sparse_rot_tol,
                 preferred_frames=clav_existing_keys,
                 prefer_existing=params.prefer_existing_keys,
-                lock_boundaries=params.lock_boundary_frames,
+                lock_boundaries=eff_lock_bounds,
+                range_start=sampled.frames[0],
+                range_end=sampled.frames[-1],
+                loop_mode=params.loop_mode,
             )
-        elif nodes.clavicle_ctrl:
-            # If clavicle share was set to 0 or disabled on re-apply, clear old clavicle curves
-            _zero_node_layer_curves(target_layer, nodes.clavicle_ctrl, _ROTATE_ATTRS)
+            # Two-stage live shoulder re-sample: handles non-FK / damped / IK-driven clavicles
+            # inside the exact same undo_chunk so Ctrl+Z stays strictly single-step.
+            if params.write_ik_translate and resample_shoulder and keyed_clav:
+                ik_tx, ik_ty, ik_tz = [], [], []
+                with preserve_scene_state(layer_to_mute=None, pause_undo=False, fast_eval=True):
+                    for i, f in enumerate(sampled.frames):
+                        cmds.currentTime(f, edit=True)
+                        p_sh_live = get_world_pivot(nodes.shoulder)
+                        d_ik_w = math_utils.compute_ik_residual_delta(
+                            p_sh_live,
+                            sampled.target_positions[i],
+                            solve_res.target_distances[i],
+                        )
+                        lx, ly, lz = world_delta_to_local_translate(d_ik_w, sampled.ik_ctrl_parent_mats[i])
+                        ik_tx.append(lx)
+                        ik_ty.append(ly)
+                        ik_tz.append(lz)
+        else:
+            _clear_stale_clavicle_curves(
+                target_layer, nodes.shoulder, nodes.ik_ctrl, explicit_clav=clear_clavicle_ctrl or nodes.clavicle_ctrl
+            )
+
+        keyed_ik: List[str] = []
+        if params.write_ik_translate:
+            keyed_ik, ik_fit = _write_fitted_delta_curves(
+                layer_name=target_layer,
+                node=nodes.ik_ctrl,
+                attrs=_TRANSLATE_ATTRS,
+                frames=sampled.frames,
+                dense_values_per_attr={
+                    "translateX": ik_tx,
+                    "translateY": ik_ty,
+                    "translateZ": ik_tz,
+                },
+                key_mode=params.key_mode,
+                tolerance=params.sparse_pos_tol,
+                preferred_frames=ik_existing_keys,
+                prefer_existing=params.prefer_existing_keys,
+                lock_boundaries=eff_lock_bounds,
+                range_start=sampled.frames[0],
+                range_end=sampled.frames[-1],
+                loop_mode=params.loop_mode,
+            )
+        else:
+            # Pure clavicle-rotation mode: zero any stale IK translate curves on this layer
+            _zero_node_layer_curves(target_layer, nodes.ik_ctrl, _TRANSLATE_ATTRS)
 
         cmds.setAttr(f"{target_layer}.weight", math_utils.clamp(params.layer_weight, 0.0, 1.0))
         cmds.currentTime(orig_time, edit=True)
@@ -1680,13 +1900,97 @@ def apply_elbow_smoothing(
     )
 
 
+def _find_dest_anim_curve_for_plug(dest_layer: str, plug: str) -> Optional[str]:
+    """Locate the animCurve driving `plug` on `dest_layer` (or BaseAnimation/pairBlend)."""
+    node, attr = plug.split(".", 1)
+    root_layer = cmds.animLayer(q=True, root=True) or "BaseAnimation"
+    if dest_layer != root_layer:
+        found = _find_layer_anim_curves(dest_layer, node, (attr,))
+        return found.get(attr)
+    src = cmds.listConnections(plug, s=True, d=False, skipConversionNodes=True) or []
+    for s in src:
+        if cmds.objectType(s, isAType="animCurve"):
+            return s
+        if cmds.nodeType(s) == "pairBlend":
+            pb_in = "in" + attr[0].upper() + attr[1:] + "1"
+            if cmds.attributeQuery(pb_in, node=s, exists=True):
+                sub = cmds.listConnections(f"{s}.{pb_in}", s=True, d=False, skipConversionNodes=True) or []
+                for sc in sub:
+                    if cmds.objectType(sc, isAType="animCurve"):
+                        return sc
+    return None
+
+
+def _reduce_baked_curve_in_range(
+    crv: str,
+    start_f: int,
+    end_f: int,
+    preferred_frames: Sequence[int],
+    tolerance: float,
+) -> None:
+    """Sparsify a freshly baked animCurve inside [start_f, end_f] while preserving outside keys."""
+    frames = list(range(start_f, end_f + 1))
+    if len(frames) < 4 or not cmds.objExists(crv):
+        return
+    vals: List[float] = []
+    for f in frames:
+        ev = cmds.keyframe(crv, q=True, eval=True, time=(f, f))
+        if not ev:
+            return
+        vals.append(float(ev[0]))
+
+    fit = math_utils.fit_sparse_hermite_vector_curve(
+        frames=frames,
+        channels=[vals],
+        tolerance=tolerance,
+        mode="sparse_adaptive",
+        preferred_frames=preferred_frames,
+        prefer_existing=True,
+        lock_boundaries=False,
+    )
+    if not fit.key_frames or len(fit.key_frames) >= len(frames):
+        return
+
+    existing_times = cmds.keyframe(crv, q=True, timeChange=True) or []
+    new_time_set = {int(round(t)) for t in fit.key_frames}
+    use_rad_tangents = (cmds.currentUnit(q=True, angle=True) == "rad")
+
+    f_vals = fit.values_per_channel[0]
+    in_angs = fit.in_angles_per_channel[0]
+    out_angs = fit.out_angles_per_channel[0]
+    locks = fit.locks_per_channel[0]
+
+    for f, v in zip(fit.key_frames, f_vals):
+        cmds.setKeyframe(crv, time=(f, f), value=float(v), inTangentType="auto", outTangentType="auto")
+
+    for st in existing_times:
+        if (start_f - 1e-3 <= st <= end_f + 1e-3) and (int(round(st)) not in new_time_set):
+            cmds.cutKey(crv, time=(st - 1e-3, st + 1e-3), clear=True)
+
+    if len(fit.key_frames) >= 2:
+        cmds.keyTangent(crv, e=True, weightedTangents=False)
+        for f, ia, oa, lk in zip(fit.key_frames, in_angs, out_angs, locks):
+            ia_v = math.radians(float(ia)) if use_rad_tangents else float(ia)
+            oa_v = math.radians(float(oa)) if use_rad_tangents else float(oa)
+            cmds.keyTangent(crv, e=True, time=(f, f), lock=False, inAngle=ia_v, outAngle=oa_v)
+            if lk:
+                cmds.keyTangent(crv, e=True, time=(f, f), lock=True)
+
+
 def bake_and_merge_layer(
     layer_name: str,
     start_frame: int,
     end_frame: int,
     destination_layer: Optional[str] = None,
+    sparse_bake: bool = False,
 ) -> List[str]:
-    """Bake all attributes on `layer_name` into `destination_layer` and delete `layer_name`."""
+    """Bake all attributes on `layer_name` into `destination_layer` and delete `layer_name`.
+
+    When `sparse_bake=True`: passes `sparseAnimCurveBake=True` to Maya AND runs an exact
+    post-bake sparse Hermite reduction pass preserving the union of BaseAnimation and
+    layer keyframes (Maya's `sparseAnimCurveBake` alone still keys every frame, while
+    `smart=(1, 0)` drops BaseAnimation keys). Single-step Ctrl+Z stays intact.
+    """
     if not layer_exists(layer_name):
         raise ValueError(f"动画层不存在: {layer_name!r}")
 
@@ -1700,6 +2004,20 @@ def bake_and_merge_layer(
     if end_f < start_f:
         raise ValueError(f"结束帧 ({end_f}) 不能小于起始帧 ({start_f})。")
 
+    # Pre-collect union of Base + Layer keyframes before baking when sparse_bake=True
+    pref_frames_by_plug: Dict[str, List[int]] = {}
+    if sparse_bake:
+        for plug in layer_attrs:
+            node, attr = plug.split(".", 1)
+            base_k = collect_existing_key_frames(node, (attr,), start_f, end_f, exclude_layer=layer_name)
+            layer_crv = _find_layer_anim_curves(layer_name, node, (attr,)).get(attr)
+            layer_k = (
+                [int(round(t)) for t in (cmds.keyframe(layer_crv, q=True, timeChange=True) or []) if start_f <= round(t) <= end_f]
+                if layer_crv
+                else []
+            )
+            pref_frames_by_plug[plug] = sorted(set(base_k) | set(layer_k))
+
     dest = destination_layer or cmds.animLayer(q=True, root=True) or "BaseAnimation"
     orig_time = cmds.currentTime(q=True)
     with undo_chunk("IK_Elbow_Smoother_BakeMerge"):
@@ -1708,12 +2026,21 @@ def bake_and_merge_layer(
             time=(start_f, end_f),
             simulation=False,
             sampleBy=1,
+            preserveOutsideKeys=True,
             resolveWithoutLayer=[layer_name],
             destinationLayer=dest,
-            sparseAnimCurveBake=False,
+            sparseAnimCurveBake=bool(sparse_bake),
             removeBakedAttributeFromLayer=False,
         )
         cmds.delete(layer_name)
+        if sparse_bake:
+            for plug in layer_attrs:
+                crv = _find_dest_anim_curve_for_plug(dest, plug)
+                if not crv:
+                    continue
+                attr = plug.split(".", 1)[1]
+                tol = 0.02 if attr in _ROTATE_ATTRS else 0.01
+                _reduce_baked_curve_in_range(crv, start_f, end_f, pref_frames_by_plug.get(plug, []), tol)
         cmds.currentTime(orig_time, edit=True)
     return layer_attrs
 
@@ -1723,7 +2050,7 @@ def bake_and_merge_layer(
 # ---------------------------------------------------------------------------
 
 def validate_stretch_target(target: StretchRigTarget) -> None:
-    """Validate nodes and writable custom stretch_up / stretch_low attributes."""
+    """Validate nodes and writable custom stretch attribute(s) (dual or single unified channel)."""
     validate_nodes(
         ArmRigNodes(
             shoulder=target.shoulder,
@@ -1733,12 +2060,19 @@ def validate_stretch_target(target: StretchRigTarget) -> None:
             clavicle_ctrl=target.clavicle_ctrl,
         )
     )
-    if not target.stretch_up_attr or not target.stretch_low_attr:
-        raise ValueError("请指定上臂拉伸属性（如 stretch_up）和下臂拉伸属性（如 stretch_low）。")
-    if target.stretch_up_attr == target.stretch_low_attr:
-        raise ValueError("上臂与下臂拉伸属性不能是同一个属性。")
+    up_attr = (target.stretch_up_attr or "").strip()
+    low_attr = (target.stretch_low_attr or "").strip()
+    if not up_attr and not low_attr:
+        raise ValueError("请至少指定 1 个拉伸属性（如 stretch_up / stretch_low 或单通道 armLength）。")
 
-    for label, attr in (("上臂拉伸属性", target.stretch_up_attr), ("下臂拉伸属性", target.stretch_low_attr)):
+    checks = []
+    if target.is_single_attr:
+        checks.append(("拉伸属性", target.primary_attr))
+    else:
+        checks.append(("上臂拉伸属性", up_attr))
+        checks.append(("下臂拉伸属性", low_attr))
+
+    for label, attr in checks:
         plug = f"{target.ik_ctrl}.{attr}"
         if not cmds.objExists(plug):
             raise ValueError(f"控制器 {target.ik_ctrl} 上不存在 {label}: {attr!r}")
@@ -1750,49 +2084,81 @@ def calibrate_stretch_attr_gains(
     target: StretchRigTarget,
     cal_frame: int,
     exclude_layer: Optional[str] = DEFAULT_LAYER_NAME,
+    fallback_cal_frame: Optional[int] = None,
 ) -> Tuple[float, float]:
-    """Empirically calibrate exact (cm_per_unit_up, cm_per_unit_low) with zero scene/Undo trace.
+    """Empirically calibrate exact cm/unit sensitivity with zero scene/Undo trace.
 
-    Works on ANY rig convention automatically:
-    - Additive cm offsets (e.g. LZ_RIG_Grp TrapMan01: +1.0 -> +1.0 cm) -> gain ~= 1.0
-    - Scale multipliers (e.g. +0.1 -> +10% of L1) -> gain ~= L1
-    - Percent / 0..10 scales or negative-sign conventions -> exact signed gain.
+    - Dual-channel mode: calibrates `stretch_up` on (shoulder->elbow) and `stretch_low` on (elbow->wrist).
+    - Single-channel mode: calibrates the unified attribute on TOTAL arm length `(L1 + L2)`.
+    - If `cal_frame` yields zero response (e.g. Auto-Stretch rigs active only when extended),
+      retries once at `fallback_cal_frame`. Raises `ValueError` instead of silently returning 1.0.
     """
-    def _measure_single_gain(attr: str, joint_a: str, joint_b: str) -> float:
+    def _measure_gain_on_frame(attr: str, joint_pairs: Sequence[Tuple[str, str]], frame: int) -> Optional[float]:
         plug = f"{target.ik_ctrl}.{attr}"
+        cmds.currentTime(frame, edit=True)
         base_val = float(cmds.getAttr(plug))
-        base_len = math_utils.vec_dist(get_world_pivot(joint_a), get_world_pivot(joint_b))
+        base_len = sum(math_utils.vec_dist(get_world_pivot(a), get_world_pivot(b)) for a, b in joint_pairs)
 
-        # Respect attribute max bound if one exists
         has_max = cmds.attributeQuery(attr, node=target.ik_ctrl, maxExists=True)
         max_lim = cmds.attributeQuery(attr, node=target.ik_ctrl, maximum=True)[0] if has_max else None
+        has_min = cmds.attributeQuery(attr, node=target.ik_ctrl, minExists=True)
+        min_lim = cmds.attributeQuery(attr, node=target.ik_ctrl, minimum=True)[0] if has_min else None
 
         for eps in (0.1, 0.5, 1.0):
             test_eps = eps
             if max_lim is not None and base_val + test_eps > max_lim:
-                test_eps = -eps
+                cand_neg = -eps
+                if min_lim is not None and base_val + cand_neg < min_lim:
+                    up_room = max_lim - base_val
+                    dn_room = base_val - min_lim
+                    test_eps = up_room if up_room >= dn_room else -dn_room
+                else:
+                    test_eps = cand_neg
+            elif min_lim is not None and base_val + test_eps < min_lim:
+                test_eps = min_lim - base_val
+            if abs(test_eps) <= 1e-6:
+                continue
             cmds.setAttr(plug, base_val + test_eps)
-            new_len = math_utils.vec_dist(get_world_pivot(joint_a), get_world_pivot(joint_b))
+            new_len = sum(math_utils.vec_dist(get_world_pivot(a), get_world_pivot(b)) for a, b in joint_pairs)
             dl = new_len - base_len
-            # Restore immediately via currentTime evaluation (leaves zero edit on keyed curves)
             cmds.setAttr(plug, base_val)
-            cmds.currentTime(cal_frame, edit=True)
+            cmds.currentTime(frame, edit=True)
             if abs(dl) > 1e-4:
                 return dl / test_eps
-        return 1.0
+        return None
+
+    def _calibrate_with_retry(attr: str, joint_pairs: Sequence[Tuple[str, str]]) -> float:
+        g = _measure_gain_on_frame(attr, joint_pairs, cal_frame)
+        if g is not None:
+            return g
+        if fallback_cal_frame is not None and fallback_cal_frame != cal_frame:
+            g = _measure_gain_on_frame(attr, joint_pairs, fallback_cal_frame)
+            if g is not None:
+                return g
+        plug = f"{target.ik_ctrl}.{attr}"
+        raise ValueError(
+            f"拉伸属性 {plug} 在弯曲帧（{cal_frame}）与伸直帧（{fallback_cal_frame}）均未引起骨长变化，请检查绑定连接或 stretch 开关是否开启。"
+        )
 
     with preserve_scene_state(layer_to_mute=exclude_layer, pause_undo=True, fast_eval=False):
-        cmds.currentTime(cal_frame, edit=True)
-        gain_up = _measure_single_gain(target.stretch_up_attr, target.shoulder, target.elbow)
-        gain_low = _measure_single_gain(target.stretch_low_attr, target.elbow, target.wrist)
+        if target.is_single_attr:
+            g_tot = _calibrate_with_retry(
+                target.primary_attr,
+                ((target.shoulder, target.elbow), (target.elbow, target.wrist)),
+            )
+            return g_tot, g_tot
+        gain_up = _calibrate_with_retry(target.stretch_up_attr, ((target.shoulder, target.elbow),))
+        gain_low = _calibrate_with_retry(target.stretch_low_attr, ((target.elbow, target.wrist),))
 
     return gain_up, gain_low
 
 
-def _pick_calibration_frame(sampled: SampledArmData) -> int:
-    """Choose the most clearly bent frame in `sampled` so auto-stretch doesn't mask calibration."""
-    best_frame = sampled.frames[0]
-    best_ratio = float("inf")
+def _pick_calibration_frames(sampled: SampledArmData) -> Tuple[int, int]:
+    """Return (most_bent_frame, most_extended_frame) for stretch gain calibration & retry."""
+    best_bent_f = sampled.frames[0]
+    best_bent_r = float("inf")
+    best_ext_f = sampled.frames[0]
+    best_ext_r = -1.0
     for f, sh, el, wr, tg in zip(
         sampled.frames,
         sampled.shoulder_positions,
@@ -1804,10 +2170,19 @@ def _pick_calibration_frame(sampled: SampledArmData) -> int:
         if lsum <= math_utils.EPS:
             continue
         r = math_utils.vec_dist(sh, tg) / lsum
-        if r < best_ratio:
-            best_ratio = r
-            best_frame = f
-    return best_frame
+        if r < best_bent_r:
+            best_bent_r = r
+            best_bent_f = f
+        if r > best_ext_r:
+            best_ext_r = r
+            best_ext_f = f
+    return best_bent_f, best_ext_f
+
+
+def _pick_calibration_frame(sampled: SampledArmData) -> int:
+    """Choose the most clearly bent frame in `sampled` (backward-compatible wrapper)."""
+    bent_f, _ = _pick_calibration_frames(sampled)
+    return bent_f
 
 
 def analyze_stretch_smoothing(
@@ -1840,6 +2215,7 @@ def analyze_stretch_smoothing(
         target_positions=sampled.target_positions,
         params=params,
         clavicle_positions=sampled.clavicle_positions,
+        frames=sampled.frames,
     )
     return res, sampled.frames
 
@@ -1851,17 +2227,17 @@ def apply_stretch_smoothing(
     params: math_utils.StretchSmoothParams,
     layer_name: str = DEFAULT_LAYER_NAME,
     clear_clavicle_ctrl: Optional[str] = None,
+    resample_shoulder: bool = True,
 ) -> StretchApplySummary:
-    """Apply Soft-IK elbow smoothing via `stretch_up`/`stretch_low` (and optional clavicle rotation).
+    """Apply Soft-IK elbow smoothing via dual or single stretch attribute(s) (+ optional clavicle).
 
     Guarantees:
     - ZERO edits to `ik_ctrl` translate / rotate / scale.
     - ZERO edits to any skeleton joint.
-    - Auto-calibrates rig stretch units empirically (works on cm, multiplier, or % rigs).
-    - When `target.clavicle_ctrl` is set and `params.clavicle_share > 0`, rotates clavicle
-      first and assigns only the leftover deficit to `stretch_up`/`stretch_low` (recomputing
-      residual stretch if any clavicle rotation axis is locked).
-    - Writes clean synchronized sparse Hermite keyframes with single-step Ctrl+Z undo.
+    - Supports both dual (`stretch_up` + `stretch_low`) and unified single stretch attributes.
+    - Auto-calibrates rig stretch units empirically (retries at most-extended frame; raises
+      clear Chinese error instead of silently falling back to 1.0).
+    - Optional two-stage live shoulder re-sample inside the same single-step Undo chunk.
     """
     validate_stretch_target(target)
     arm_nodes = ArmRigNodes(
@@ -1881,11 +2257,11 @@ def apply_stretch_smoothing(
         pause_undo=True,
     )
 
-    # 2. Auto-calibrate exact cm/unit sensitivity on most bent frame
-    cal_frame = _pick_calibration_frame(sampled)
-    gain_up, gain_low = calibrate_stretch_attr_gains(target, cal_frame, exclude_layer=layer_name)
-    safe_gain_up = gain_up if abs(gain_up) > 1e-5 else 1.0
-    safe_gain_low = gain_low if abs(gain_low) > 1e-5 else 1.0
+    # 2. Auto-calibrate exact cm/unit sensitivity (bent frame, retry at extended frame)
+    bent_frame, ext_frame = _pick_calibration_frames(sampled)
+    gain_up, gain_low = calibrate_stretch_attr_gains(
+        target, bent_frame, exclude_layer=layer_name, fallback_cal_frame=ext_frame
+    )
 
     # 3. Pure-math Soft-IK cushion (+ optional clavicle spherical swing)
     solve_res = math_utils.solve_stretch_cushion_sequence(
@@ -1895,6 +2271,7 @@ def apply_stretch_smoothing(
         target_positions=sampled.target_positions,
         params=params,
         clavicle_positions=sampled.clavicle_positions,
+        frames=sampled.frames,
     )
 
     n = len(sampled.frames)
@@ -1926,12 +2303,29 @@ def apply_stretch_smoothing(
     delta_l1_cm = list(solve_res.delta_l1_cm)
     delta_l2_cm = list(solve_res.delta_l2_cm)
 
+    max_frac = math_utils.clamp(params.max_stretch_pct / 100.0, 0.001, 0.25)
+    cap_knee = 0.80 * max_frac
+    cap_headroom = max(1e-6, max_frac - cap_knee)
+
+    up_ratio = math_utils.clamp(params.stretch_up_ratio, 0.0, 1.0)
+
+    def _compute_residual_deltas_from_shoulder(p_sh_actual: math_utils.Vec3, idx: int) -> Tuple[float, float]:
+        l1_i = math_utils.vec_dist(sampled.shoulder_positions[idx], sampled.elbow_positions[idx])
+        l2_i = math_utils.vec_dist(sampled.elbow_positions[idx], sampled.wrist_positions[idx])
+        d_ach = math_utils.vec_dist(p_sh_actual, sampled.target_positions[idx])
+        d_tgt = solve_res.desired_distances_faded[idx]
+        raw_frac = max(0.0, (d_ach / max(1e-5, d_tgt)) - 1.0)
+        if raw_frac <= 1e-6:
+            frac = 0.0
+        elif raw_frac <= cap_knee:
+            frac = raw_frac
+        else:
+            frac = cap_knee + cap_headroom * math.tanh((raw_frac - cap_knee) / cap_headroom)
+        d_total = (l1_i + l2_i) * frac
+        return d_total * up_ratio, d_total * (1.0 - up_ratio)
+
     if use_clav_write:
         prev_clav_delta: Optional[Tuple[float, float, float]] = None
-        max_frac = math_utils.clamp(params.max_stretch_pct / 100.0, 0.001, 0.25)
-        cap_knee = 0.80 * max_frac
-        cap_headroom = max(1e-6, max_frac - cap_knee)
-
         for i in range(n):
             assert sampled.clavicle_positions is not None
             assert sampled.clavicle_world_mats is not None
@@ -1954,9 +2348,7 @@ def apply_stretch_smoothing(
             clav_ry.append(delta_deg[1])
             clav_rz.append(delta_deg[2])
 
-            # If any clavicle axis is locked, recompute exact residual micro-stretch
-            # against the actually achieved shoulder position.
-            if not all(clav_mask):
+            if not all(clav_mask) and not resample_shoulder:
                 p_c = sampled.clavicle_positions[i]
                 v0 = om2.MVector(
                     sampled.shoulder_positions[i][0] - p_c[0],
@@ -1965,47 +2357,45 @@ def apply_stretch_smoothing(
                 )
                 v_rot = v0 * achieved_r_dw
                 p_sh_ach = (p_c[0] + float(v_rot.x), p_c[1] + float(v_rot.y), p_c[2] + float(v_rot.z))
-                l1_i = math_utils.vec_dist(sampled.shoulder_positions[i], sampled.elbow_positions[i])
-                l2_i = math_utils.vec_dist(sampled.elbow_positions[i], sampled.wrist_positions[i])
-                d_ach = math_utils.vec_dist(p_sh_ach, sampled.target_positions[i])
-                d_tgt = solve_res.desired_distances_faded[i]
-                raw_frac = max(0.0, (d_ach / max(1e-5, d_tgt)) - 1.0)
-                if raw_frac <= 1e-6:
-                    frac = 0.0
-                elif raw_frac <= cap_knee:
-                    frac = raw_frac
-                else:
-                    frac = cap_knee + cap_headroom * math.tanh((raw_frac - cap_knee) / cap_headroom)
-                delta_l1_cm[i] = l1_i * frac
-                delta_l2_cm[i] = l2_i * frac
+                delta_l1_cm[i], delta_l2_cm[i] = _compute_residual_deltas_from_shoulder(p_sh_ach, i)
 
-    delta_up_vals = [dl1 / safe_gain_up for dl1 in delta_l1_cm]
-    delta_low_vals = [dl2 / safe_gain_low for dl2 in delta_l2_cm]
+    if target.is_single_attr:
+        prim = target.primary_attr
+        stretch_attrs: Tuple[str, ...] = (prim,)
+        out_up_name, out_low_name = prim, ""
+    else:
+        stretch_attrs = (target.stretch_up_attr.strip(), target.stretch_low_attr.strip())
+        out_up_name, out_low_name = stretch_attrs[0], stretch_attrs[1]
 
-    # Convert percentage tolerance into attribute units via average sensitivity
-    avg_rest_bone = 0.5 * solve_res.rest_arm_length
-    avg_gain = 0.5 * (abs(safe_gain_up) + abs(safe_gain_low))
-    attr_tol = max(1e-4, ((params.sparse_tol_pct / 100.0) * avg_rest_bone) / max(1e-5, avg_gain))
-
-    stretch_attrs = (target.stretch_up_attr, target.stretch_low_attr)
-    existing_keys = collect_existing_key_frames(
-        target.ik_ctrl,
-        stretch_attrs,
-        sampled.frames[0],
-        sampled.frames[-1],
-        exclude_layer=layer_name,
-    )
-    clav_existing_keys = (
+    existing_keys = _merge_preferred_frames(
         collect_existing_key_frames(
-            target.clavicle_ctrl,
-            _ROTATE_ATTRS,
+            target.ik_ctrl,
+            stretch_attrs,
             sampled.frames[0],
             sampled.frames[-1],
             exclude_layer=layer_name,
+        ),
+        params.protected_frames,
+        sampled.frames[0],
+        sampled.frames[-1],
+    )
+    clav_existing_keys = (
+        _merge_preferred_frames(
+            collect_existing_key_frames(
+                target.clavicle_ctrl,
+                _ROTATE_ATTRS,
+                sampled.frames[0],
+                sampled.frames[-1],
+                exclude_layer=layer_name,
+            ),
+            params.protected_frames,
+            sampled.frames[0],
+            sampled.frames[-1],
         )
         if use_clav_write and target.clavicle_ctrl
         else []
     )
+    eff_lock_bounds = bool(params.lock_boundary_frames and not params.loop_mode)
 
     # 4. Atomic Undo-protected write (NEVER touches ik_ctrl translate/rotate/scale!)
     orig_time = cmds.currentTime(q=True)
@@ -2032,27 +2422,53 @@ def apply_stretch_smoothing(
                 tolerance=params.sparse_rot_tol,
                 preferred_frames=clav_existing_keys,
                 prefer_existing=params.prefer_existing_keys,
-                lock_boundaries=params.lock_boundary_frames,
+                lock_boundaries=eff_lock_bounds,
+                range_start=sampled.frames[0],
+                range_end=sampled.frames[-1],
+                loop_mode=params.loop_mode,
             )
-        elif clear_clavicle_ctrl and cmds.objExists(clear_clavicle_ctrl):
-            _zero_node_layer_curves(target_layer, clear_clavicle_ctrl, _ROTATE_ATTRS)
-        elif target.clavicle_ctrl and cmds.objExists(target.clavicle_ctrl):
-            _zero_node_layer_curves(target_layer, target.clavicle_ctrl, _ROTATE_ATTRS)
+            # Two-stage live shoulder re-sample for non-FK / damped clavicles
+            if resample_shoulder and keyed_clav:
+                with preserve_scene_state(layer_to_mute=None, pause_undo=False, fast_eval=True):
+                    for i, f in enumerate(sampled.frames):
+                        cmds.currentTime(f, edit=True)
+                        p_sh_live = get_world_pivot(target.shoulder)
+                        delta_l1_cm[i], delta_l2_cm[i] = _compute_residual_deltas_from_shoulder(p_sh_live, i)
+        else:
+            _clear_stale_clavicle_curves(
+                target_layer,
+                target.shoulder,
+                target.ik_ctrl,
+                explicit_clav=clear_clavicle_ctrl or target.clavicle_ctrl,
+            )
+
+        if target.is_single_attr:
+            prim = target.primary_attr
+            dense_map = {prim: [(dl1 + dl2) / gain_up for dl1, dl2 in zip(delta_l1_cm, delta_l2_cm)]}
+            attr_tol = max(1e-4, ((params.sparse_tol_pct / 100.0) * solve_res.rest_arm_length) / max(1e-5, abs(gain_up)))
+        else:
+            dense_map = {
+                stretch_attrs[0]: [dl1 / gain_up for dl1 in delta_l1_cm],
+                stretch_attrs[1]: [dl2 / gain_low for dl2 in delta_l2_cm],
+            }
+            avg_rest_bone = 0.5 * solve_res.rest_arm_length
+            avg_gain = 0.5 * (abs(gain_up) + abs(gain_low))
+            attr_tol = max(1e-4, ((params.sparse_tol_pct / 100.0) * avg_rest_bone) / max(1e-5, avg_gain))
 
         _written, fit = _write_fitted_delta_curves(
             layer_name=target_layer,
             node=target.ik_ctrl,
             attrs=stretch_attrs,
             frames=sampled.frames,
-            dense_values_per_attr={
-                target.stretch_up_attr: delta_up_vals,
-                target.stretch_low_attr: delta_low_vals,
-            },
+            dense_values_per_attr=dense_map,
             key_mode=params.key_mode,
             tolerance=attr_tol,
             preferred_frames=existing_keys,
             prefer_existing=params.prefer_existing_keys,
-            lock_boundaries=params.lock_boundary_frames,
+            lock_boundaries=eff_lock_bounds,
+            range_start=sampled.frames[0],
+            range_end=sampled.frames[-1],
+            loop_mode=params.loop_mode,
         )
         cmds.setAttr(f"{target_layer}.weight", math_utils.clamp(params.layer_weight, 0.0, 1.0))
         cmds.currentTime(orig_time, edit=True)
@@ -2062,10 +2478,10 @@ def apply_stretch_smoothing(
         frame_start=sampled.frames[0],
         frame_end=sampled.frames[-1],
         solve_result=solve_res,
-        stretch_up_attr=target.stretch_up_attr,
-        stretch_low_attr=target.stretch_low_attr,
-        gain_up_cm_per_unit=safe_gain_up,
-        gain_low_cm_per_unit=safe_gain_low,
+        stretch_up_attr=out_up_name,
+        stretch_low_attr=out_low_name,
+        gain_up_cm_per_unit=gain_up,
+        gain_low_cm_per_unit=gain_low,
         key_mode=params.key_mode,
         total_frames=n,
         written_key_count=len(fit.key_frames) if fit else 0,

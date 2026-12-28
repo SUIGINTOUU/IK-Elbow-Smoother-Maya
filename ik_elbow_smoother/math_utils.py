@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import re
 from typing import List, Optional, Sequence, Tuple
 
 Vec3 = Tuple[float, float, float]
@@ -275,22 +276,175 @@ def _reflect_index(idx: int, length: int) -> int:
     return idx
 
 
-def gaussian_smooth_zero_phase(values: Sequence[float], sigma: float) -> List[float]:
-    """Apply symmetric zero-phase 1D Gaussian smoothing with reflect boundary padding."""
+def _wrap_index(idx: int, length: int, period_drop_last: bool = True) -> int:
+    """Wrap array index periodically for seamless loop filtering.
+
+    When `period_drop_last=True` and `length > 2`, assumes Maya-style closed loops
+    where frame[0] and frame[-1] share the same pose (period = length - 1).
+    """
+    if length <= 1:
+        return 0
+    period = (length - 1) if (period_drop_last and length > 2) else length
+    return idx % period
+
+
+def gaussian_smooth_zero_phase(
+    values: Sequence[float],
+    sigma: float,
+    wrap: bool = False,
+    period_drop_last: bool = True,
+    range_sigma: float = 0.0,
+) -> List[float]:
+    """Apply symmetric zero-phase 1D Gaussian (or bilateral edge-preserving) smoothing.
+
+    - `wrap=False`: reflect boundary padding (default, backward-compatible).
+    - `wrap=True`: periodic wrap padding for seamless loop cycles.
+    - `range_sigma > 0`: lightweight 1D bilateral weight exp(-dv^2 / (2*range_sigma^2))
+      so sharp impacts/holds stay crisp while small pumping jitters smooth out.
+    """
     n = len(values)
     if n <= 1 or sigma <= 1e-5:
         return list(values)
 
     kernel = gaussian_kernel_1d(sigma)
     radius = len(kernel) // 2
+    use_bilateral = range_sigma > 1e-6
+    inv_2r2 = 0.5 / (range_sigma * range_sigma) if use_bilateral else 0.0
+
     out = [0.0] * n
     for i in range(n):
+        v_ctr = values[i]
         acc = 0.0
+        w_sum = 0.0
         for offset in range(-radius, radius + 1):
-            src_i = _reflect_index(i + offset, n)
-            acc += values[src_i] * kernel[offset + radius]
-        out[i] = acc
+            src_i = (
+                _wrap_index(i + offset, n, period_drop_last=period_drop_last)
+                if wrap
+                else _reflect_index(i + offset, n)
+            )
+            v_src = values[src_i]
+            w = kernel[offset + radius]
+            if use_bilateral:
+                dv = v_src - v_ctr
+                w *= math.exp(-dv * dv * inv_2r2)
+            acc += v_src * w
+            w_sum += w
+        out[i] = (acc / w_sum) if w_sum > EPS else v_ctr
+
+    if wrap and period_drop_last and n > 2:
+        out[-1] = out[0]
     return out
+
+
+def parse_frame_list(text: str) -> Tuple[int, ...]:
+    """Parse user-entered frame list like '12, 24-28, -5--1, 45' into sorted unique ints."""
+    raw = (text or "").strip()
+    if not raw:
+        return ()
+    tokens = re.split(r"[\s,;，；]+", raw)
+    out = set()
+    for tok in tokens:
+        if not tok:
+            continue
+        m_rng = re.fullmatch(r"(-?\d+)[-~](-?\d+)", tok)
+        if m_rng:
+            a, b = int(m_rng.group(1)), int(m_rng.group(2))
+            lo, hi = (a, b) if a <= b else (b, a)
+            for f in range(lo, hi + 1):
+                out.add(f)
+        elif re.fullmatch(r"-?\d+", tok):
+            out.add(int(tok))
+        else:
+            raise ValueError(f"保护帧格式无效: {tok!r}（示例: 12, 24-28）")
+    return tuple(sorted(out))
+
+
+def compute_protected_frame_weights(
+    num_frames: int,
+    frames: Optional[Sequence[int]],
+    protected_frames: Sequence[int],
+    feather: int = 2,
+    wrap: bool = False,
+) -> List[float]:
+    """Build per-frame [0, 1] mask locking `protected_frames` at 0.0 with C2 feathering."""
+    if num_frames <= 0:
+        return []
+    if not protected_frames:
+        return [1.0] * num_frames
+
+    frame_seq = list(frames) if frames is not None else list(range(num_frames))
+    prot_set = {int(f) for f in protected_frames}
+    prot_indices = [i for i, f in enumerate(frame_seq) if int(f) in prot_set]
+    if not prot_indices:
+        return [1.0] * num_frames
+
+    period = (num_frames - 1) if (wrap and num_frames > 2) else 0
+    span = max(1, int(feather) + 1)
+    weights = [1.0] * num_frames
+    for i in range(num_frames):
+        min_d = span
+        for pi in prot_indices:
+            d = abs(i - pi)
+            if period > 0:
+                d = min(d, period - (d % period) if d > 0 else 0)
+            if d < min_d:
+                min_d = d
+                if min_d == 0:
+                    break
+        if min_d == 0:
+            weights[i] = 0.0
+        elif min_d < span:
+            weights[i] = smootherstep(0.0, float(span), float(min_d))
+    return weights
+
+
+def detect_pole_vector_flips(
+    shoulder_positions: Sequence[Vec3],
+    elbow_positions: Sequence[Vec3],
+    target_positions: Sequence[Vec3],
+    flip_angle_thresh_deg: float = 110.0,
+    flip_max_elbow_deg: float = 170.0,
+) -> List[int]:
+    """Detect frame indices where elbow/knee plane normal flips sharply below straightness."""
+    n = min(len(shoulder_positions), len(elbow_positions), len(target_positions))
+    if n < 2:
+        return []
+
+    l1_list = [vec_dist(shoulder_positions[i], elbow_positions[i]) for i in range(n)]
+    l2_list = [vec_dist(elbow_positions[i], target_positions[i]) for i in range(n)]
+    l_max = robust_rest_bone_length(l1_list) + robust_rest_bone_length(l2_list)
+    if l_max <= EPS:
+        return []
+    min_cross = 1e-4 * l_max * l_max
+    cos_thresh = math.cos(math.radians(clamp(flip_angle_thresh_deg, 30.0, 179.0)))
+
+    flips: List[int] = []
+    prev_normal: Optional[Vec3] = None
+    prev_idx = -1
+
+    for i in range(n):
+        sh = shoulder_positions[i]
+        el = elbow_positions[i]
+        tg = target_positions[i]
+        ang_deg = math.degrees(
+            law_of_cosines_elbow_angle(vec_dist(sh, el), vec_dist(el, tg), vec_dist(sh, tg))
+        )
+        if ang_deg >= flip_max_elbow_deg:
+            continue
+        v1 = vec_sub(el, sh)
+        v2 = vec_sub(tg, sh)
+        cr = vec_cross(v1, v2)
+        cr_len = vec_len(cr)
+        if cr_len < min_cross:
+            continue
+        normal = vec_scale(cr, 1.0 / cr_len)
+        if prev_normal is not None and (i - prev_idx) <= 3:
+            if vec_dot(prev_normal, normal) < cos_thresh:
+                flips.append(i)
+        prev_normal = normal
+        prev_idx = i
+
+    return flips
 
 
 def compute_boundary_fade(
@@ -425,6 +579,9 @@ class SmoothParams:
     fade_in_frames: int = 3           # Boundary smootherstep ramp-in length
     fade_out_frames: int = 3          # Boundary smootherstep ramp-out length
     lock_boundary_frames: bool = True # Strictly keep start & end frame delta == 0.0
+    loop_mode: bool = False           # Seamless wrap padding (overrides boundary lock/fade)
+    protected_frames: Tuple[int, ...] = ()  # Frames forced to 0.0 delta with +/-2f feather
+    edge_preserve_deg: float = 0.0    # Optional bilateral range sigma (deg); 0 = disabled
     write_ik_translate: bool = True   # Allow writing IK wrist translation deltas
     write_clavicle: bool = True       # Allow writing clavicle rotation deltas
     layer_weight: float = 1.0         # Weight applied to Additive AnimLayer [0, 1]
@@ -450,6 +607,7 @@ class ArmMetrics:
     max_angular_accel_deg: float      # peak |d2(angle)/dt2| deg/frame^2 (sharp IK pop spike)
     ratios: List[float] = field(default_factory=list)
     elbow_angles_deg: List[float] = field(default_factory=list)
+    pole_flip_indices: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -478,6 +636,9 @@ def compute_arm_metrics(
     shoulder_positions: Sequence[Vec3],
     target_positions: Sequence[Vec3],
     knee_ratio: float = 0.92,
+    elbow_positions: Optional[Sequence[Vec3]] = None,
+    flip_angle_thresh_deg: float = 110.0,
+    flip_max_elbow_deg: float = 170.0,
 ) -> ArmMetrics:
     """Evaluate extension ratios, elbow angles, velocities, and pop-spike acceleration."""
     max_len = bone_l1 + bone_l2
@@ -521,6 +682,18 @@ def compute_arm_metrics(
     max_acc = max(accels) if accels else 0.0
     rms_acc = math.sqrt(sum(a * a for a in accels) / len(accels)) if accels else 0.0
 
+    flips = (
+        detect_pole_vector_flips(
+            shoulder_positions,
+            elbow_positions,
+            target_positions,
+            flip_angle_thresh_deg=flip_angle_thresh_deg,
+            flip_max_elbow_deg=flip_max_elbow_deg,
+        )
+        if elbow_positions is not None
+        else []
+    )
+
     return ArmMetrics(
         bone_l1=bone_l1,
         bone_l2=bone_l2,
@@ -534,6 +707,7 @@ def compute_arm_metrics(
         max_angular_accel_deg=max_acc,
         ratios=ratios,
         elbow_angles_deg=angles_deg,
+        pole_flip_indices=flips,
     )
 
 
@@ -561,6 +735,7 @@ def solve_elbow_smoothing_sequence(
     target_positions: Sequence[Vec3],
     params: SmoothParams,
     clavicle_positions: Optional[Sequence[Vec3]] = None,
+    frames: Optional[Sequence[int]] = None,
 ) -> SequenceSolveResult:
     """Run full pure-math IK elbow smoothing pipeline across a sampled frame range.
 
@@ -611,10 +786,17 @@ def solve_elbow_smoothing_sequence(
         for d in raw_distances
     ]
 
-    # 4. Zero-phase Gaussian filtering in elbow-angle space
+    # 4. Zero-phase Gaussian (or bilateral edge-preserving) filtering in elbow-angle space
+    range_sig_rad = math.radians(max(0.0, params.edge_preserve_deg))
     if params.gaussian_sigma > 1e-5 and n > 1:
         knee_angles = [law_of_cosines_elbow_angle(l1, l2, d) for d in knee_distances]
-        smooth_angles = gaussian_smooth_zero_phase(knee_angles, params.gaussian_sigma)
+        smooth_angles = gaussian_smooth_zero_phase(
+            knee_angles,
+            params.gaussian_sigma,
+            wrap=params.loop_mode,
+            period_drop_last=True,
+            range_sigma=range_sig_rad,
+        )
         filtered_distances = [
             clamp(distance_from_elbow_angle(l1, l2, ang), d_min_safe, d_cap)
             for ang in smooth_angles
@@ -629,7 +811,12 @@ def solve_elbow_smoothing_sequence(
         zone_weights = [1.0] * n
     else:
         env_sigma = max(1.0, 0.5 * params.gaussian_sigma)
-        ratio_env = gaussian_smooth_zero_phase(raw_ratios, env_sigma)
+        ratio_env = gaussian_smooth_zero_phase(
+            raw_ratios,
+            env_sigma,
+            wrap=params.loop_mode,
+            period_drop_last=True,
+        )
         # Transition smoothly from smooth_start up to r_knee
         edge1 = max(smooth_start + 0.05, r_knee)
         zone_weights = [
@@ -643,13 +830,25 @@ def solve_elbow_smoothing_sequence(
         for dk, df, wz in zip(knee_distances, filtered_distances, zone_weights)
     ]
 
-    # 6. Frame-range boundary smootherstep fade-in / fade-out
-    fade_weights = compute_boundary_fade(
-        n,
-        params.fade_in_frames,
-        params.fade_out_frames,
-        lock_endpoints=params.lock_boundary_frames,
-    )
+    # 6. Frame-range boundary fade (skipped in loop_mode) & protected-frame feathering
+    if params.loop_mode:
+        fade_weights = [1.0] * n
+    else:
+        fade_weights = compute_boundary_fade(
+            n,
+            params.fade_in_frames,
+            params.fade_out_frames,
+            lock_endpoints=params.lock_boundary_frames,
+        )
+    if params.protected_frames:
+        prot_weights = compute_protected_frame_weights(
+            n,
+            frames,
+            params.protected_frames,
+            feather=2,
+            wrap=params.loop_mode,
+        )
+        fade_weights = [fw * pw for fw, pw in zip(fade_weights, prot_weights)]
     target_distances = [
         d_raw + fw * (d_comb - d_raw)
         for d_raw, d_comb, fw in zip(raw_distances, combined_distances, fade_weights)
@@ -724,7 +923,9 @@ def solve_elbow_smoothing_sequence(
         eval_shoulders = pred_shoulders
         eval_targets = pred_targets
 
-    before_metrics = compute_arm_metrics(l1, l2, shoulder_positions, target_positions, knee_ratio=r_knee)
+    before_metrics = compute_arm_metrics(
+        l1, l2, shoulder_positions, target_positions, knee_ratio=r_knee, elbow_positions=elbow_positions
+    )
     after_metrics = compute_arm_metrics(l1, l2, eval_shoulders, eval_targets, knee_ratio=r_knee)
 
     return SequenceSolveResult(
@@ -1186,6 +1387,10 @@ class StretchSmoothParams:
     fade_in_frames: int = 3             # boundary smootherstep fade-in frames
     fade_out_frames: int = 3            # boundary smootherstep fade-out frames
     lock_boundary_frames: bool = True   # strictly keep start & end frame delta == 0.0
+    loop_mode: bool = False             # seamless wrap padding (overrides boundary lock/fade)
+    protected_frames: Tuple[int, ...] = ()  # frames forced to 0.0 delta with +/-2f feather
+    edge_preserve_deg: float = 0.0      # optional bilateral range sigma (deg); 0 = disabled
+    stretch_up_ratio: float = 0.5       # upper/thigh share of total micro-stretch [0, 1]
     clavicle_share: float = 0.0         # 0..1 fraction of correction absorbed by clavicle first
     max_clavicle_angle_deg: float = 0.0 # soft max clavicle compensation angle (deg)
     layer_weight: float = 1.0           # Additive AnimLayer overall blend [0, 1]
@@ -1224,6 +1429,7 @@ class StretchSolveResult:
     predicted_shoulder_positions: List[Vec3] = field(default_factory=list)
     desired_distances_faded: List[float] = field(default_factory=list)
     max_clavicle_angle_deg: float = 0.0
+    pole_flip_indices: List[int] = field(default_factory=list)
 
 
 def format_frame_ranges(frames: Sequence[int], max_groups: int = 6) -> str:
@@ -1268,6 +1474,7 @@ def solve_stretch_cushion_sequence(
     target_positions: Sequence[Vec3],
     params: StretchSmoothParams,
     clavicle_positions: Optional[Sequence[Vec3]] = None,
+    frames: Optional[Sequence[int]] = None,
 ) -> StretchSolveResult:
     """Solve proportional Stretch Up / Stretch Low deltas (optionally preceded by clavicle swing).
 
@@ -1330,12 +1537,19 @@ def solve_stretch_cushion_sequence(
         ]
 
     # 2. Zero-phase anti-pumping smoothing in elbow-angle space (wide gentle transition, zero cliff!)
+    range_sig_rad = math.radians(max(0.0, params.edge_preserve_deg))
     if sigma > 1e-5 and n > 1:
         knee_angles_rad = [
             law_of_cosines_elbow_angle(a, 1.0 - a, r)
             for a, r in zip(alphas, knee_ratios)
         ]
-        smooth_angles_rad = gaussian_smooth_zero_phase(knee_angles_rad, sigma)
+        smooth_angles_rad = gaussian_smooth_zero_phase(
+            knee_angles_rad,
+            sigma,
+            wrap=params.loop_mode,
+            period_drop_last=True,
+            range_sigma=range_sig_rad,
+        )
 
         # Only pull extended peaks smoothly toward smooth_angles (never squash valleys),
         # using a wide C2 smootherstep ramp over [125 deg .. 155 deg] so entry never kinks.
@@ -1358,14 +1572,25 @@ def solve_stretch_cushion_sequence(
     else:
         desired_ratios = list(knee_ratios)
 
-    # 3. Apply boundary fade BEFORE splitting between clavicle swing and residual micro-stretch
-    # so start/end frames (fw == 0.0) guarantee strictly zero clavicle angle AND zero stretch.
-    fade_weights = compute_boundary_fade(
-        n,
-        params.fade_in_frames,
-        params.fade_out_frames,
-        lock_endpoints=params.lock_boundary_frames,
-    )
+    # 3. Apply boundary fade (skipped in loop_mode) + protected-frame feathering BEFORE split
+    if params.loop_mode:
+        fade_weights = [1.0] * n
+    else:
+        fade_weights = compute_boundary_fade(
+            n,
+            params.fade_in_frames,
+            params.fade_out_frames,
+            lock_endpoints=params.lock_boundary_frames,
+        )
+    if params.protected_frames:
+        prot_weights = compute_protected_frame_weights(
+            n,
+            frames,
+            params.protected_frames,
+            feather=2,
+            wrap=params.loop_mode,
+        )
+        fade_weights = [fw * pw for fw, pw in zip(fade_weights, prot_weights)]
     use_clav = (
         clavicle_positions is not None
         and params.clavicle_share > 1e-6
@@ -1374,12 +1599,15 @@ def solve_stretch_cushion_sequence(
 
     cap_knee = 0.80 * max_frac
     cap_headroom = max(1e-6, max_frac - cap_knee)
+    up_ratio = clamp(params.stretch_up_ratio, 0.0, 1.0)
 
     clav_quats: List[Quat] = []
     clav_angles: List[float] = []
     pred_shoulders: List[Vec3] = []
     desired_dists_faded: List[float] = []
     final_fracs: List[float] = []
+    delta_l1_cm: List[float] = []
+    delta_l2_cm: List[float] = []
 
     lw = clamp(params.layer_weight, 0.0, 1.0)
     after_angles: List[float] = []
@@ -1421,6 +1649,12 @@ def solve_stretch_cushion_sequence(
         else:
             frac = cap_knee + cap_headroom * math.tanh((raw_frac - cap_knee) / cap_headroom)
 
+        d_total = lsum * frac
+        dl1 = d_total * up_ratio
+        dl2 = d_total * (1.0 - up_ratio)
+        delta_l1_cm.append(dl1)
+        delta_l2_cm.append(dl2)
+
         clav_quats.append(q_clav)
         clav_angles.append(ang_deg)
         pred_shoulders.append(p_sh_new)
@@ -1428,19 +1662,18 @@ def solve_stretch_cushion_sequence(
         if ang_deg > max_clav_angle:
             max_clav_angle = ang_deg
 
-        # Evaluate blended shoulder + stretched bone lengths for accurate UI preview metrics
+        # Evaluate blended shoulder + exact split bone lengths for accurate UI preview metrics
         p_sh_eval = (
             vec_add(shoulder_positions[i], vec_scale(vec_sub(p_sh_new, shoulder_positions[i]), lw))
             if lw < 1.0 - 1e-6
             else p_sh_new
         )
         d_eval = vec_dist(p_sh_eval, target_positions[i])
-        l1_new = l1_list[i] * (1.0 + lw * frac)
-        l2_new = l2_list[i] * (1.0 + lw * frac)
+        l1_new = l1_list[i] + lw * dl1
+        l2_new = l2_list[i] + lw * dl2
         after_angles.append(math.degrees(law_of_cosines_elbow_angle(l1_new, l2_new, d_eval)))
 
-    delta_l1_cm = [l1_list[i] * final_fracs[i] for i in range(n)]
-    delta_l2_cm = [l2_list[i] * final_fracs[i] for i in range(n)]
+    flips = detect_pole_vector_flips(shoulder_positions, elbow_positions, target_positions)
 
     straight_thresh = 172.0
     straight_indices = [i for i, ang in enumerate(before_angles) if ang >= straight_thresh]
@@ -1477,4 +1710,5 @@ def solve_stretch_cushion_sequence(
         predicted_shoulder_positions=pred_shoulders,
         desired_distances_faded=desired_dists_faded,
         max_clavicle_angle_deg=max_clav_angle * lw,
+        pole_flip_indices=flips,
     )

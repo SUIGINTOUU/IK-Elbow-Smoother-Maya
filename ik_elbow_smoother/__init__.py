@@ -15,7 +15,7 @@ from __future__ import annotations
 import importlib
 import sys
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 __all__ = ["show_ui", "reload_plugin", "__version__"]
 
 
@@ -41,7 +41,7 @@ def reload_plugin(reopen_ui=True):
         except Exception:
             pass
 
-    for sub in ("math_utils", "maya_ops", "ui", "test_scene"):
+    for sub in ("math_utils", "maya_ops", "waveform_widget", "ui", "test_scene"):
         full_name = f"{__name__}.{sub}"
         if full_name in sys.modules:
             importlib.reload(sys.modules[full_name])
