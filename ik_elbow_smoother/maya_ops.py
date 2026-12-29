@@ -109,9 +109,12 @@ class StretchApplySummary:
     written_key_count: int = 0
     fit_error_units: float = 0.0
     used_fallback: bool = False
+    fallback_reason: str = ""
     keyed_clavicle_attrs: List[str] = field(default_factory=list)
     clavicle_key_count: int = 0
     used_fallback_clavicle: bool = False
+    fallback_reason_clavicle: str = ""
+    pre_auto_stretch_detected: bool = False
 
 
 def list_writable_custom_numeric_attrs(node: str) -> List[str]:
@@ -239,6 +242,8 @@ class ApplySummary:
     clavicle_fit_error: float = 0.0
     used_fallback_ik: bool = False
     used_fallback_clavicle: bool = False
+    fallback_reason_ik: str = ""
+    fallback_reason_clavicle: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -1835,6 +1840,7 @@ def apply_elbow_smoothing(
             # Two-stage live shoulder re-sample: handles non-FK / damped / IK-driven clavicles
             # inside the exact same undo_chunk so Ctrl+Z stays strictly single-step.
             if params.write_ik_translate and resample_shoulder and keyed_clav:
+                cmds.setAttr(f"{target_layer}.weight", 1.0)
                 ik_tx, ik_ty, ik_tz = [], [], []
                 with preserve_scene_state(layer_to_mute=None, pause_undo=False, fast_eval=True):
                     for i, f in enumerate(sampled.frames):
@@ -1897,6 +1903,8 @@ def apply_elbow_smoothing(
         clavicle_fit_error=clav_fit.max_fit_error if clav_fit else 0.0,
         used_fallback_ik=bool(ik_fit.used_fallback) if ik_fit else False,
         used_fallback_clavicle=bool(clav_fit.used_fallback) if clav_fit else False,
+        fallback_reason_ik=ik_fit.fallback_reason if ik_fit else "",
+        fallback_reason_clavicle=clav_fit.fallback_reason if clav_fit else "",
     )
 
 
@@ -2153,6 +2161,67 @@ def calibrate_stretch_attr_gains(
     return gain_up, gain_low
 
 
+def detect_pre_auto_stretch(
+    target: StretchRigTarget,
+    bent_frame: int,
+    ext_frame: int,
+    gain_up: float,
+    exclude_layer: Optional[str] = DEFAULT_LAYER_NAME,
+) -> bool:
+    """Detect rigs whose auto-stretch runs AFTER manual stretch_up/low (e.g. TrapMan01).
+
+    On such rigs: L_man = L_rest + stretch_up + stretch_low, s_auto = max(1, d / L_man).
+    Adding a small +eps to stretch_up on an over-extended frame changes total bone length
+    by ~0 instead of +eps * gain_up until manual stretch overtakes the auto-stretch offset.
+    """
+    if bent_frame == ext_frame or abs(gain_up) <= 1e-5:
+        return False
+    attr = target.primary_attr if target.is_single_attr else target.stretch_up_attr.strip()
+    plug = f"{target.ik_ctrl}.{attr}"
+    with preserve_scene_state(layer_to_mute=exclude_layer, pause_undo=True, fast_eval=False):
+        cmds.currentTime(bent_frame, edit=True)
+        l_bent = (
+            math_utils.vec_dist(get_world_pivot(target.shoulder), get_world_pivot(target.elbow))
+            + math_utils.vec_dist(get_world_pivot(target.elbow), get_world_pivot(target.wrist))
+        )
+        cmds.currentTime(ext_frame, edit=True)
+        l_ext = (
+            math_utils.vec_dist(get_world_pivot(target.shoulder), get_world_pivot(target.elbow))
+            + math_utils.vec_dist(get_world_pivot(target.elbow), get_world_pivot(target.wrist))
+        )
+        if l_ext <= l_bent + 0.25:
+            return False
+
+        base_val = float(cmds.getAttr(plug))
+        has_max = cmds.attributeQuery(attr, node=target.ik_ctrl, maxExists=True)
+        max_lim = cmds.attributeQuery(attr, node=target.ik_ctrl, maximum=True)[0] if has_max else None
+        has_min = cmds.attributeQuery(attr, node=target.ik_ctrl, minExists=True)
+        min_lim = cmds.attributeQuery(attr, node=target.ik_ctrl, minimum=True)[0] if has_min else None
+
+        test_eps = 0.5
+        if max_lim is not None and base_val + test_eps > max_lim:
+            if min_lim is not None and base_val - test_eps < min_lim:
+                test_eps = min(0.1, max(0.0, max_lim - base_val))
+                if abs(test_eps) <= 1e-5:
+                    return False
+            else:
+                test_eps = -test_eps
+        if abs(test_eps) <= 1e-5:
+            return False
+
+        cmds.setAttr(plug, base_val + test_eps)
+        new_l_ext = (
+            math_utils.vec_dist(get_world_pivot(target.shoulder), get_world_pivot(target.elbow))
+            + math_utils.vec_dist(get_world_pivot(target.elbow), get_world_pivot(target.wrist))
+        )
+        cmds.setAttr(plug, base_val)
+        cmds.currentTime(ext_frame, edit=True)
+
+        exp_dl = abs(test_eps * gain_up)
+        act_dl = abs(new_l_ext - l_ext)
+        return exp_dl > 1e-4 and act_dl < 0.35 * exp_dl
+
+
 def _pick_calibration_frames(sampled: SampledArmData) -> Tuple[int, int]:
     """Return (most_bent_frame, most_extended_frame) for stretch gain calibration & retry."""
     best_bent_f = sampled.frames[0]
@@ -2262,6 +2331,38 @@ def apply_stretch_smoothing(
     gain_up, gain_low = calibrate_stretch_attr_gains(
         target, bent_frame, exclude_layer=layer_name, fallback_cal_frame=ext_frame
     )
+    pre_auto_stretch = detect_pre_auto_stretch(
+        target, bent_frame, ext_frame, gain_up, exclude_layer=layer_name
+    )
+
+    base_up_vals: List[float] = []
+    base_low_vals: List[float] = []
+    bent_idx = sampled.frames.index(bent_frame) if bent_frame in sampled.frames else 0
+    l1_bent = math_utils.vec_dist(sampled.shoulder_positions[bent_idx], sampled.elbow_positions[bent_idx])
+    l2_bent = math_utils.vec_dist(sampled.elbow_positions[bent_idx], sampled.wrist_positions[bent_idx])
+    if pre_auto_stretch:
+        up_plug = f"{target.ik_ctrl}.{target.primary_attr if target.is_single_attr else target.stretch_up_attr.strip()}"
+        low_plug = None if target.is_single_attr else f"{target.ik_ctrl}.{target.stretch_low_attr.strip()}"
+        with preserve_scene_state(layer_to_mute=layer_name, pause_undo=True, fast_eval=True):
+            for f in sampled.frames:
+                cmds.currentTime(f, edit=True)
+                base_up_vals.append(float(cmds.getAttr(up_plug)))
+                base_low_vals.append(float(cmds.getAttr(low_plug)) if low_plug else 0.0)
+    base_up_bent = base_up_vals[bent_idx] if base_up_vals else 0.0
+    base_low_bent = base_low_vals[bent_idx] if base_low_vals else 0.0
+    base_manual_lengths: Optional[List[float]] = None
+    if pre_auto_stretch:
+        if target.is_single_attr:
+            base_manual_lengths = [
+                (l1_bent + l2_bent) + (base_up_vals[i] - base_up_bent) * gain_up
+                for i in range(len(sampled.frames))
+            ]
+        else:
+            base_manual_lengths = [
+                (l1_bent + (base_up_vals[i] - base_up_bent) * gain_up)
+                + (l2_bent + (base_low_vals[i] - base_low_bent) * gain_low)
+                for i in range(len(sampled.frames))
+            ]
 
     # 3. Pure-math Soft-IK cushion (+ optional clavicle spherical swing)
     solve_res = math_utils.solve_stretch_cushion_sequence(
@@ -2272,9 +2373,18 @@ def apply_stretch_smoothing(
         params=params,
         clavicle_positions=sampled.clavicle_positions,
         frames=sampled.frames,
+        base_manual_lengths=base_manual_lengths,
     )
 
     n = len(sampled.frames)
+    sampled_l1s = [
+        math_utils.vec_dist(sampled.shoulder_positions[i], sampled.elbow_positions[i])
+        for i in range(n)
+    ]
+    sampled_l2s = [
+        math_utils.vec_dist(sampled.elbow_positions[i], sampled.wrist_positions[i])
+        for i in range(n)
+    ]
     has_clav = bool(
         target.clavicle_ctrl
         and sampled.clavicle_positions is not None
@@ -2303,29 +2413,31 @@ def apply_stretch_smoothing(
     delta_l1_cm = list(solve_res.delta_l1_cm)
     delta_l2_cm = list(solve_res.delta_l2_cm)
 
-    max_frac = math_utils.clamp(params.max_stretch_pct / 100.0, 0.001, 0.25)
-    cap_knee = 0.80 * max_frac
-    cap_headroom = max(1e-6, max_frac - cap_knee)
-
     up_ratio = math_utils.clamp(params.stretch_up_ratio, 0.0, 1.0)
 
-    def _compute_residual_deltas_from_shoulder(p_sh_actual: math_utils.Vec3, idx: int) -> Tuple[float, float]:
-        l1_i = math_utils.vec_dist(sampled.shoulder_positions[idx], sampled.elbow_positions[idx])
-        l2_i = math_utils.vec_dist(sampled.elbow_positions[idx], sampled.wrist_positions[idx])
-        d_ach = math_utils.vec_dist(p_sh_actual, sampled.target_positions[idx])
-        d_tgt = solve_res.desired_distances_faded[idx]
-        raw_frac = max(0.0, (d_ach / max(1e-5, d_tgt)) - 1.0)
-        if raw_frac <= 1e-6:
-            frac = 0.0
-        elif raw_frac <= cap_knee:
-            frac = raw_frac
-        else:
-            frac = cap_knee + cap_headroom * math.tanh((raw_frac - cap_knee) / cap_headroom)
-        d_total = (l1_i + l2_i) * frac
-        return d_total * up_ratio, d_total * (1.0 - up_ratio)
+    def _apply_auto_stretch_takeover(
+        dl1_bend: float,
+        dl2_bend: float,
+        l1_cur: float,
+        l2_cur: float,
+        idx: int,
+    ) -> Tuple[float, float]:
+        if not pre_auto_stretch or (dl1_bend + dl2_bend) <= 1e-5:
+            return dl1_bend, dl2_bend
+        if target.is_single_attr:
+            l_man_base = (l1_bent + l2_bent) + (base_up_vals[idx] - base_up_bent) * gain_up
+            takeover_tot = max(0.0, (l1_cur + l2_cur) - l_man_base)
+            return takeover_tot * up_ratio + dl1_bend, takeover_tot * (1.0 - up_ratio) + dl2_bend
+        l1_man_base = l1_bent + (base_up_vals[idx] - base_up_bent) * gain_up
+        l2_man_base = l2_bent + (base_low_vals[idx] - base_low_bent) * gain_low
+        takeover_1 = max(0.0, l1_cur - l1_man_base)
+        takeover_2 = max(0.0, l2_cur - l2_man_base)
+        return takeover_1 + dl1_bend, takeover_2 + dl2_bend
 
+    did_path_a = False
     if use_clav_write:
         prev_clav_delta: Optional[Tuple[float, float, float]] = None
+        ach_shoulders: List[math_utils.Vec3] = []
         for i in range(n):
             assert sampled.clavicle_positions is not None
             assert sampled.clavicle_world_mats is not None
@@ -2356,8 +2468,24 @@ def apply_stretch_smoothing(
                     sampled.shoulder_positions[i][2] - p_c[2],
                 )
                 v_rot = v0 * achieved_r_dw
-                p_sh_ach = (p_c[0] + float(v_rot.x), p_c[1] + float(v_rot.y), p_c[2] + float(v_rot.z))
-                delta_l1_cm[i], delta_l2_cm[i] = _compute_residual_deltas_from_shoulder(p_sh_ach, i)
+                ach_shoulders.append((p_c[0] + float(v_rot.x), p_c[1] + float(v_rot.y), p_c[2] + float(v_rot.z)))
+
+        if ach_shoulders:
+            did_path_a = True
+            delta_l1_cm, delta_l2_cm, _ = math_utils.solve_residual_stretch_sequence(
+                shoulder_positions=ach_shoulders,
+                target_positions=sampled.target_positions,
+                l1_list=sampled_l1s,
+                l2_list=sampled_l2s,
+                desired_angles_rad=solve_res.desired_angles_rad,
+                fade_weights=solve_res.fade_weights,
+                params=params,
+            )
+            if pre_auto_stretch:
+                for i in range(n):
+                    delta_l1_cm[i], delta_l2_cm[i] = _apply_auto_stretch_takeover(
+                        delta_l1_cm[i], delta_l2_cm[i], sampled_l1s[i], sampled_l2s[i], i
+                    )
 
     if target.is_single_attr:
         prim = target.primary_attr
@@ -2370,7 +2498,7 @@ def apply_stretch_smoothing(
     existing_keys = _merge_preferred_frames(
         collect_existing_key_frames(
             target.ik_ctrl,
-            stretch_attrs,
+            tuple(stretch_attrs) + _TRANSLATE_ATTRS + _ROTATE_ATTRS,
             sampled.frames[0],
             sampled.frames[-1],
             exclude_layer=layer_name,
@@ -2428,19 +2556,53 @@ def apply_stretch_smoothing(
                 loop_mode=params.loop_mode,
             )
             # Two-stage live shoulder re-sample for non-FK / damped clavicles
-            if resample_shoulder and keyed_clav:
+            did_live_resample = bool(resample_shoulder and keyed_clav)
+            if did_live_resample:
+                cmds.setAttr(f"{target_layer}.weight", 1.0)
+                live_shoulders: List[math_utils.Vec3] = []
+                live_l1s: List[float] = []
+                live_l2s: List[float] = []
                 with preserve_scene_state(layer_to_mute=None, pause_undo=False, fast_eval=True):
                     for i, f in enumerate(sampled.frames):
                         cmds.currentTime(f, edit=True)
                         p_sh_live = get_world_pivot(target.shoulder)
-                        delta_l1_cm[i], delta_l2_cm[i] = _compute_residual_deltas_from_shoulder(p_sh_live, i)
+                        live_shoulders.append(p_sh_live)
+                        if pre_auto_stretch:
+                            p_el_cur = get_world_pivot(target.elbow)
+                            p_wr_cur = get_world_pivot(target.wrist)
+                            live_l1s.append(math_utils.vec_dist(p_sh_live, p_el_cur))
+                            live_l2s.append(math_utils.vec_dist(p_el_cur, p_wr_cur))
+                        else:
+                            live_l1s.append(sampled_l1s[i])
+                            live_l2s.append(sampled_l2s[i])
+                delta_l1_cm, delta_l2_cm, _ = math_utils.solve_residual_stretch_sequence(
+                    shoulder_positions=live_shoulders,
+                    target_positions=sampled.target_positions,
+                    l1_list=live_l1s,
+                    l2_list=live_l2s,
+                    desired_angles_rad=solve_res.desired_angles_rad,
+                    fade_weights=solve_res.fade_weights,
+                    params=params,
+                )
+                if pre_auto_stretch:
+                    for i in range(n):
+                        delta_l1_cm[i], delta_l2_cm[i] = _apply_auto_stretch_takeover(
+                            delta_l1_cm[i], delta_l2_cm[i], live_l1s[i], live_l2s[i], i
+                        )
         else:
+            did_live_resample = False
             _clear_stale_clavicle_curves(
                 target_layer,
                 target.shoulder,
                 target.ik_ctrl,
                 explicit_clav=clear_clavicle_ctrl or target.clavicle_ctrl,
             )
+
+        if pre_auto_stretch and not did_live_resample and not did_path_a:
+            for i in range(n):
+                delta_l1_cm[i], delta_l2_cm[i] = _apply_auto_stretch_takeover(
+                    delta_l1_cm[i], delta_l2_cm[i], sampled_l1s[i], sampled_l2s[i], i
+                )
 
         if target.is_single_attr:
             prim = target.primary_attr
@@ -2487,7 +2649,10 @@ def apply_stretch_smoothing(
         written_key_count=len(fit.key_frames) if fit else 0,
         fit_error_units=fit.max_fit_error if fit else 0.0,
         used_fallback=bool(fit.used_fallback) if fit else False,
+        fallback_reason=fit.fallback_reason if fit else "",
         keyed_clavicle_attrs=keyed_clav,
         clavicle_key_count=len(clav_fit.key_frames) if clav_fit else 0,
         used_fallback_clavicle=bool(clav_fit.used_fallback) if clav_fit else False,
+        fallback_reason_clavicle=clav_fit.fallback_reason if clav_fit else "",
+        pre_auto_stretch_detected=pre_auto_stretch,
     )

@@ -274,13 +274,16 @@ def run_all() -> None:
             assert win.btn_next_pop.isEnabled()
             win._step_problem_frame(1)
 
-            # optionVar persistence roundtrip
+            # Verify start_angle slider removed + optionVar persistence roundtrip
+            assert not hasattr(win, "sl_start_angle"), "sl_start_angle should be removed from UI"
             win.chk_loop_mode.setChecked(True)
             win.chk_sparse_bake.setChecked(False)
+            win.sl_edge_preserve.setValue(12.0)
             win._save_prefs()
             ui.close_existing_ui()
             win = ik_elbow_smoother.show_ui()
             assert win.chk_loop_mode.isChecked() and not win.chk_sparse_bake.isChecked()
+            assert abs(win.sl_edge_preserve.value() - 12.0) < 1e-4
 
             # 100% ToolTip check across all interactive widgets
             missing = []
@@ -298,6 +301,269 @@ def run_all() -> None:
         assert win_r is not None
         ui.close_existing_ui()
         print(f"[PASS] Maya {ver} S6 UI+Waveform+SideLayer+optionVar+ToolTips+Reload (v{ik_elbow_smoother.__version__})")
+
+        # 7. Screenshot 2 regression: 3 zero keys + multi-hump stretch must NOT balloon or go negative
+        frames_s7 = list(range(0, 303))
+        dense_s7 = [0.0] * 303
+        for a7, b7 in ((8, 24), (60, 70), (103, 111), (118, 137), (143, 147), (178, 248)):
+            for f7 in range(a7, b7 + 1):
+                u7 = (f7 - a7) / max(1, b7 - a7)
+                dense_s7[f7] = 0.7 * math.sin(math.pi * u7)
+        in_s7, out_s7, _ = math_utils._fit_hermite_tangents_1d(dense_s7, [0, 282, 302])
+        for t7 in range(0, 303):
+            if t7 <= 282:
+                pv7 = math_utils._eval_hermite_segment(dense_s7[0], dense_s7[282], out_s7[0], in_s7[1], 282.0, t7 / 282.0)
+            else:
+                pv7 = math_utils._eval_hermite_segment(dense_s7[282], dense_s7[302], out_s7[1], in_s7[2], 20.0, (t7 - 282) / 20.0)
+            assert abs(pv7) <= 1e-10, f"Zero-to-zero balloon arch at f{t7}: {pv7}"
+
+        fit_s7 = math_utils.fit_sparse_hermite_vector_curve(
+            frames_s7, [dense_s7, dense_s7], tolerance=0.02,
+            mode="existing_keys_only", preferred_frames=[0, 282, 302], lock_boundaries=True,
+        )
+        assert fit_s7.used_fallback and fit_s7.fallback_reason == "too_sparse"
+        assert len(fit_s7.key_frames) >= 15, f"Expected adaptive fallback keys >= 15, got {len(fit_s7.key_frames)}"
+        for j7 in range(len(fit_s7.key_indices) - 1):
+            a7 = fit_s7.key_indices[j7]
+            b7 = fit_s7.key_indices[j7 + 1]
+            if b7 - a7 > 1:
+                dt7 = float(b7 - a7)
+                m07 = math.tan(math.radians(fit_s7.out_angles_per_channel[0][j7]))
+                m17 = math.tan(math.radians(fit_s7.in_angles_per_channel[0][j7 + 1]))
+                for t7 in range(a7 + 1, b7):
+                    pv7 = math_utils._eval_hermite_segment(
+                        dense_s7[a7], dense_s7[b7], m07, m17, dt7, (t7 - a7) / dt7
+                    )
+                    assert pv7 >= -1e-5, f"Negative overshoot in fallback fit at f{t7}: {pv7}"
+
+        # Maya E2E: 3 zero keys on stretch_up/low, zero keys on ik_ctrl.t/r, oscillating body
+        info7 = test_scene.create_drag_test_scene(new_scene=True, start_frame=1, end_frame=60)
+        ik7 = info7["ik_ctrl"]
+        for attr7 in ("stretch_up", "stretch_low"):
+            old_c7 = cmds.listConnections(f"{ik7}.{attr7}", s=True, d=False, type="animCurve") or []
+            if old_c7:
+                cmds.delete(old_c7)
+            for kf7 in (1, 52, 60):
+                cmds.setKeyframe(ik7, at=attr7, t=kf7, v=0.0)
+        # Clear any t/r keys on ik_ctrl so stretch fallback triggers purely from 3 zero stretch keys
+        tr_c7 = cmds.listConnections(ik7, s=True, d=False, type="animCurve") or []
+        for tc7 in tr_c7:
+            con7 = cmds.listConnections(f"{tc7}.output", s=False, d=True, plugs=True) or []
+            if any(p.split(".")[-1] in ("translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ") for p in con7):
+                cmds.delete(tc7)
+        st_tgt7 = maya_ops.StretchRigTarget(
+            info7["shoulder"], info7["elbow"], info7["wrist"], ik7,
+            "stretch_up", "stretch_low", clavicle_ctrl=info7["clavicle_ctrl"],
+        )
+        sum7 = maya_ops.apply_stretch_smoothing(
+            st_tgt7, 1, 60,
+            math_utils.StretchSmoothParams(
+                clavicle_share=0.65, max_clavicle_angle_deg=12.0,
+                max_stretch_pct=3.5, layer_weight=0.5,
+                key_mode="existing_keys_only", lock_boundary_frames=True,
+            ),
+            resample_shoulder=True,
+        )
+        assert sum7.used_fallback and sum7.fallback_reason == "too_sparse", (
+            f"Expected too_sparse fallback, got used={sum7.used_fallback}, reason={sum7.fallback_reason}"
+        )
+        assert sum7.written_key_count >= 10, f"Expected >= 10 stretch keys, got {sum7.written_key_count}"
+        min_s7 = 0.0
+        with maya_ops.suspend_undo():
+            for f7 in range(1, 61):
+                cmds.currentTime(f7, edit=True)
+                vu7 = cmds.getAttr(f"{ik7}.stretch_up")
+                vl7 = cmds.getAttr(f"{ik7}.stretch_low")
+                min_s7 = min(min_s7, vu7, vl7)
+                assert vu7 >= -1e-5 and vl7 >= -1e-5, f"Negative stretch at f{f7}: up={vu7}, low={vl7}"
+                if f7 in (1, 60):
+                    assert abs(vu7) <= 1e-6 and abs(vl7) <= 1e-6, f"Boundary drift at f{f7}: up={vu7}, low={vl7}"
+        print(
+            f"[PASS] Maya {ver} S7 Anti-balloon & too_sparse fallback "
+            f"(fit_keys={len(fit_s7.key_frames)}, maya_keys={sum7.written_key_count}, min_stretch={min_s7:.2e})"
+        )
+
+        # 8. Pre-straight start_angle_deg activation threshold (never shrinks bones, 0.0 below threshold)
+        l_arm = 30.0
+        def _pt_for_angle(deg_val: float):
+            d_val = 2.0 * l_arm * math.sin(math.radians(deg_val) * 0.5)
+            return (d_val, 0.0, 0.0)
+        sh8 = [(0.0, 0.0, 0.0)] * 3
+        el8 = [(15.0, 10.0, 0.0)] * 3
+        wr8 = [(30.0, 0.0, 0.0)] * 3
+        # Make actual segment lengths == 30.0 each
+        el8 = [(30.0 * math.cos(math.radians(40.0)), 30.0 * math.sin(math.radians(40.0)), 0.0)] * 3
+        wr8 = [(el8[0][0] + 30.0 * math.cos(math.radians(-40.0)), 0.0, 0.0)] * 3
+        cl8 = [(-10.0, 0.0, 0.0)] * 3
+        tg8 = [_pt_for_angle(125.0), _pt_for_angle(148.0), _pt_for_angle(180.0)]
+        r8_early = math_utils.solve_stretch_cushion_sequence(
+            sh8, el8, wr8, tg8,
+            math_utils.StretchSmoothParams(
+                start_angle_deg=135.0, cushion_strength=55.0, smooth_strength=50.0,
+                max_stretch_pct=8.0, lock_boundary_frames=False,
+                clavicle_share=0.65, max_clavicle_angle_deg=12.0,
+            ),
+            clavicle_positions=cl8,
+        )
+        r8_late = math_utils.solve_stretch_cushion_sequence(
+            sh8, el8, wr8, tg8,
+            math_utils.StretchSmoothParams(
+                start_angle_deg=160.0, cushion_strength=55.0, smooth_strength=50.0,
+                max_stretch_pct=8.0, lock_boundary_frames=False,
+                clavicle_share=0.65, max_clavicle_angle_deg=12.0,
+            ),
+            clavicle_positions=cl8,
+        )
+        assert r8_early.applied_stretch_pct[0] == 0.0 and r8_early.clavicle_angles_deg[0] == 0.0
+        assert r8_early.applied_stretch_pct[1] > 0.0 or r8_early.clavicle_angles_deg[1] > 0.0
+        assert all(p >= 0.0 for p in r8_early.applied_stretch_pct)
+        assert r8_late.applied_stretch_pct[0] == 0.0 and r8_late.applied_stretch_pct[1] == 0.0
+        assert r8_late.clavicle_angles_deg[1] == 0.0
+        assert all(p >= 0.0 for p in r8_late.applied_stretch_pct)
+
+        # Auto-linked start_angle_deg=None smooth entry check (zero shrink, monotonic, pop drop)
+        r_seq8 = [0.70, 0.78, 0.85, 0.90, 0.94, 0.975, 1.005, 1.035, 1.06, 1.08, 1.09, 1.09, 1.08, 1.06, 1.03, 0.99, 0.94, 0.88, 0.80, 0.70]
+        sh8a = [(0.0, 0.0, 0.0)] * len(r_seq8)
+        el8a = []
+        wr8a = []
+        tg8a = []
+        for rv in r_seq8:
+            d8 = rv * 60.0
+            sc8 = rv if rv > 1.0 else 1.0
+            l18, l28 = 30.0 * sc8, 30.0 * sc8
+            tg8a.append((d8, 0.0, 0.0))
+            if d8 >= l18 + l28 - 1e-9:
+                el8a.append((l18, 0.0, 0.0))
+                wr8a.append((l18 + l28, 0.0, 0.0))
+            else:
+                x8 = 0.5 * d8
+                y8 = math.sqrt(max(0.0, l18 * l18 - x8 * x8))
+                el8a.append((x8, y8, 0.0))
+                wr8a.append((d8, 0.0, 0.0))
+        r8_auto = math_utils.solve_stretch_cushion_sequence(
+            sh8a, el8a, wr8a, tg8a,
+            math_utils.StretchSmoothParams(
+                start_angle_deg=None, cushion_strength=55.0, smooth_strength=50.0,
+                max_stretch_pct=3.5, lock_boundary_frames=True,
+            ),
+        )
+        assert all(p >= 0.0 for p in r8_auto.applied_stretch_pct)
+        recoil8 = sum(1 for i8 in range(0, 10) if r8_auto.after_angles_deg[i8 + 1] < r8_auto.after_angles_deg[i8] - 0.05)
+        assert recoil8 == 0, f"Auto-linked cushion had entry recoil: {recoil8}"
+        assert r8_auto.after_max_pop_deg < r8_auto.before_max_pop_deg * 0.45, (
+            f"Pop reduction insufficient: {r8_auto.before_max_pop_deg:.2f} -> {r8_auto.after_max_pop_deg:.2f}"
+        )
+        print(
+            f"[PASS] Maya {ver} S8 Auto-linked cushion & compat start_angle_deg "
+            f"(pop {r8_auto.before_max_pop_deg:.1f}°->{r8_auto.after_max_pop_deg:.1f}°, recoil={recoil8} | "
+            f"compat 148° @135 st={r8_early.applied_stretch_pct[1]:.2f}% @160 st={r8_late.applied_stretch_pct[1]:.2f}%)"
+        )
+
+        # 9. Exact TrapMan01 pre-auto-stretch simulation: s_auto = max(1, d / (L_rest + st_up + st_low)) at 150%!
+        cmds.file(new=True, force=True)
+        cmds.select(clear=True)
+        sh9 = cmds.joint(name="s9_sh", p=(0, 100, 0))
+        el9 = cmds.joint(name="s9_el", p=(35, 99, -2))
+        wr9 = cmds.joint(name="s9_wr", p=(70, 100, 0))
+        cmds.joint(sh9, e=True, oj="xyz", sao="yup", ch=True, zso=True)
+        cmds.joint(wr9, e=True, oj="none", zso=True)
+        rest_l1_9 = cmds.getAttr(f"{el9}.tx")
+        rest_l2_9 = cmds.getAttr(f"{wr9}.tx")
+        ikh9, _ = cmds.ikHandle(name="s9_ikh", sj=sh9, ee=wr9, solver="ikRPsolver")
+        c9 = cmds.circle(name="s9_hand_ik_ctrl", nr=(0, 1, 0), r=4, ch=False)[0]
+        cmds.xform(c9, ws=True, t=(70, 100, 0))
+        cmds.parent(ikh9, c9)
+        cmds.addAttr(c9, ln="stretch_up", at="double", dv=0.0, k=True)
+        cmds.addAttr(c9, ln="stretch_low", at="double", dv=0.0, k=True)
+
+        db9 = cmds.createNode("distanceBetween", name="s9_db")
+        cmds.connectAttr(f"{sh9}.worldMatrix[0]", f"{db9}.inMatrix1", force=True)
+        cmds.connectAttr(f"{c9}.worldMatrix[0]", f"{db9}.inMatrix2", force=True)
+
+        pma_l1 = cmds.createNode("plusMinusAverage")
+        cmds.setAttr(f"{pma_l1}.input1D[0]", rest_l1_9)
+        cmds.connectAttr(f"{c9}.stretch_up", f"{pma_l1}.input1D[1]", force=True)
+
+        pma_l2 = cmds.createNode("plusMinusAverage")
+        cmds.setAttr(f"{pma_l2}.input1D[0]", rest_l2_9)
+        cmds.connectAttr(f"{c9}.stretch_low", f"{pma_l2}.input1D[1]", force=True)
+
+        pma_tot = cmds.createNode("plusMinusAverage")
+        cmds.connectAttr(f"{pma_l1}.output1D", f"{pma_tot}.input1D[0]", force=True)
+        cmds.connectAttr(f"{pma_l2}.output1D", f"{pma_tot}.input1D[1]", force=True)
+
+        md_rat = cmds.createNode("multiplyDivide")
+        cmds.setAttr(f"{md_rat}.operation", 2)  # divide
+        cmds.connectAttr(f"{db9}.distance", f"{md_rat}.input1X", force=True)
+        cmds.connectAttr(f"{pma_tot}.output1D", f"{md_rat}.input2X", force=True)
+
+        cond9 = cmds.createNode("condition")
+        cmds.setAttr(f"{cond9}.operation", 2)  # greater than
+        cmds.setAttr(f"{cond9}.secondTerm", 1.0)
+        cmds.connectAttr(f"{md_rat}.outputX", f"{cond9}.firstTerm", force=True)
+        cmds.connectAttr(f"{md_rat}.outputX", f"{cond9}.colorIfTrueR", force=True)
+        cmds.setAttr(f"{cond9}.colorIfFalseR", 1.0)
+
+        md_out = cmds.createNode("multiplyDivide")
+        cmds.connectAttr(f"{pma_l1}.output1D", f"{md_out}.input1X", force=True)
+        cmds.connectAttr(f"{pma_l2}.output1D", f"{md_out}.input1Y", force=True)
+        cmds.connectAttr(f"{cond9}.outColorR", f"{md_out}.input2X", force=True)
+        cmds.connectAttr(f"{cond9}.outColorR", f"{md_out}.input2Y", force=True)
+        cmds.connectAttr(f"{md_out}.outputX", f"{el9}.tx", force=True)
+        cmds.connectAttr(f"{md_out}.outputY", f"{wr9}.tx", force=True)
+
+        for f9 in range(1, 31):
+            # 45 cm (bent ~80 deg) -> 105 cm (150% over-extended!) -> 45 cm
+            cmds.setKeyframe(c9, at="tx", t=f9, v=45.0 + 60.0 * (math.sin(math.pi * (f9 - 1) / 29.0) ** 2))
+
+        st_tgt9 = maya_ops.StretchRigTarget(sh9, el9, wr9, c9, "stretch_up", "stretch_low")
+        g9_u, g9_l = maya_ops.calibrate_stretch_attr_gains(st_tgt9, 1, fallback_cal_frame=15)
+        assert maya_ops.detect_pre_auto_stretch(st_tgt9, 1, 15, g9_u), "Failed to detect pre_auto_stretch rig!"
+
+        with maya_ops.suspend_undo():
+            s9_before_angs = []
+            for f9 in range(1, 31):
+                cmds.currentTime(f9, edit=True)
+                ps9_b, pe9_b, pw9_b = maya_ops.get_world_pivot(sh9), maya_ops.get_world_pivot(el9), maya_ops.get_world_pivot(wr9)
+                s9_before_angs.append(math.degrees(math_utils.law_of_cosines_elbow_angle(
+                    math_utils.vec_dist(ps9_b, pe9_b), math_utils.vec_dist(pe9_b, pw9_b), math_utils.vec_dist(ps9_b, pw9_b)
+                )))
+            ang9_before = s9_before_angs[14]
+            assert ang9_before >= 179.0
+            _, s9_pop_b, _ = math_utils._angle_dynamics(s9_before_angs)
+
+        cmds.flushUndo()
+        sum9 = maya_ops.apply_stretch_smoothing(
+            st_tgt9, 1, 30,
+            math_utils.StretchSmoothParams(max_stretch_pct=6.0, cushion_strength=65.0),
+        )
+        assert sum9.pre_auto_stretch_detected
+        with maya_ops.suspend_undo():
+            s9_after_angs = []
+            for f9 in range(1, 31):
+                cmds.currentTime(f9, edit=True)
+                ps9_a, pe9_a, pw9_a = maya_ops.get_world_pivot(sh9), maya_ops.get_world_pivot(el9), maya_ops.get_world_pivot(wr9)
+                l1_9a_f = math_utils.vec_dist(ps9_a, pe9_a)
+                l2_9a_f = math_utils.vec_dist(pe9_a, pw9_a)
+                d9_a_f = math_utils.vec_dist(ps9_a, pw9_a)
+                s9_after_angs.append(math.degrees(math_utils.law_of_cosines_elbow_angle(l1_9a_f, l2_9a_f, d9_a_f)))
+                if f9 == 15:
+                    l1_9a, l2_9a = l1_9a_f, l2_9a_f
+                    ang9_after = s9_after_angs[-1]
+            _, s9_pop_a, _ = math_utils._angle_dynamics(s9_after_angs)
+            assert ang9_after < 152.0, f"150% auto-stretch arm failed to bend! ang={ang9_after:.1f}"
+            assert (l1_9a + l2_9a) <= 105.0 * 1.065, f"Bone bloated: {l1_9a + l2_9a:.2f}"
+            assert s9_pop_a < s9_pop_b * 0.50, f"S9 pop reduction <50%: {s9_pop_b:.2f} -> {s9_pop_a:.2f}"
+            for bf9 in (1, 30):
+                cmds.currentTime(bf9, edit=True)
+                assert abs(cmds.getAttr(f"{c9}.stretch_up")) <= 1e-6
+                assert abs(cmds.getAttr(f"{c9}.stretch_low")) <= 1e-6
+        cmds.undo()
+        assert cmds.undoInfo(q=True, undoQueueEmpty=True), "S9 auto-stretch apply pushed >1 undo!"
+        print(
+            f"[PASS] Maya {ver} S9 Pre-Auto-Stretch 150% takeover "
+            f"(f15 ang {ang9_before:.1f}°->{ang9_after:.1f}°, pop {s9_pop_b:.1f}°->{s9_pop_a:.1f}°, len={l1_9a + l2_9a:.2f}cm)"
+        )
     finally:
         # Restore user optionVars cleanly
         for k in opt_keys:

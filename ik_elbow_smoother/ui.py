@@ -21,8 +21,9 @@
 
 from __future__ import annotations
 
+import math
 import traceback
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
@@ -79,6 +80,27 @@ def _qt_align_right_vcenter():
 def _qt_msg_buttons():
     std = getattr(QtWidgets.QMessageBox, "StandardButton", QtWidgets.QMessageBox)
     return std.Yes, std.No
+
+
+def _qt_no_frame():
+    return getattr(QtWidgets.QFrame, "Shape", QtWidgets.QFrame).NoFrame
+
+
+def _qt_scrollbar_off():
+    return getattr(QtCore.Qt, "ScrollBarPolicy", QtCore.Qt).ScrollBarAlwaysOff
+
+
+def _format_fallback_note(items: Sequence[Tuple[str, bool, str]]) -> str:
+    """Format clear per-channel fallback messages when existing_keys_only auto-switches."""
+    parts: List[str] = []
+    for label, used_fb, reason in items:
+        if not used_fb:
+            continue
+        if reason == "too_sparse":
+            parts.append(f"{label}原关键帧过稀（未覆盖有效段），已自动改用智能稀疏")
+        else:
+            parts.append(f"{label}原关键帧不足 2 个，已自动改用智能稀疏")
+    return "；".join(parts)
 
 
 def _set_form_row_visible(form: QtWidgets.QFormLayout, field: QtWidgets.QWidget, visible: bool) -> None:
@@ -216,7 +238,8 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         self.setWindowTitle(WINDOW_TITLE)
         self.setWindowFlags(self.windowFlags() | _qt_window_flag())
         self.setMinimumWidth(440)
-        self.resize(470, 825)
+        self.setMinimumHeight(560)
+        self.resize(485, 860)
         self._drag_start_weight: Optional[float] = None
         self._last_clavicle_ctrl: Optional[str] = None
         self._problem_frames: List[int] = []
@@ -239,6 +262,18 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         root_layout = QtWidgets.QVBoxLayout(self)
         root_layout.setContentsMargins(8, 8, 8, 8)
         root_layout.setSpacing(6)
+
+        # Frameless scroll area keeps bottom action buttons pinned and never clipped
+        scroll_area = QtWidgets.QScrollArea(self)
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(_qt_no_frame())
+        scroll_area.setHorizontalScrollBarPolicy(_qt_scrollbar_off())
+        scroll_content = QtWidgets.QWidget(scroll_area)
+        content_layout = QtWidgets.QVBoxLayout(scroll_content)
+        content_layout.setContentsMargins(0, 0, 2, 0)
+        content_layout.setSpacing(6)
+        scroll_area.setWidget(scroll_content)
+        root_layout.addWidget(scroll_area, 1)
 
         # 1. Mode & Rig targets
         rig_group = QtWidgets.QGroupBox("目标与模式", self)
@@ -356,7 +391,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         self.joints_panel.setVisible(False)
         rig_layout.addWidget(self.joints_panel)
 
-        root_layout.addWidget(rig_group)
+        content_layout.addWidget(rig_group)
 
         # 2. Range, boundary lock, keying mode & layer
         range_group = QtWidgets.QGroupBox("帧范围与关键帧", self)
@@ -466,7 +501,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
         range_grid.addWidget(self.le_layer_name, 5, 1, 1, 3)
         range_grid.addWidget(self.lbl_layer_status, 5, 4)
 
-        root_layout.addWidget(range_group)
+        content_layout.addWidget(range_group)
 
         # 3. Parameters (mode-sensitive clean sliders)
         param_group = QtWidgets.QGroupBox("参数", self)
@@ -493,12 +528,12 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
 
         self.sl_cushion = FloatSliderRow(
             0.0, 100.0, 55.0, decimals=0, step=5.0, suffix="%",
-            tooltip="缓冲柔和度：数值越大，手臂靠近绷直时减速缓冲越柔和。",
+            tooltip="缓冲柔和度：数值越大，手臂靠近绷直时越早开始减速缓震，过渡越柔和（起效范围自动联动）。",
             parent=self,
         )
         self.sl_smooth = FloatSliderRow(
             0.0, 100.0, 50.0, decimals=0, step=5.0, suffix="%",
-            tooltip="防抽搐平滑：抚平手肘反复伸缩的碎抖动；0% 仅做进出绷直缓冲。",
+            tooltip="防抽搐平滑：按曲率优化抚平手肘/膝盖进出绷直和反复伸缩的弹跳抖动；0% 仅做缓冲。",
             parent=self,
         )
         self.sl_max_stretch = FloatSliderRow(
@@ -543,7 +578,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
 
         self._param_form = form
         param_vbox.addLayout(form)
-        root_layout.addWidget(param_group)
+        content_layout.addWidget(param_group)
 
         # 4. Diagnostic report + mini waveform viewer
         report_group = QtWidgets.QGroupBox("诊断结果", self)
@@ -583,7 +618,7 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
             "选中 IK 手腕/脚部控制器后点击「自动识别」，再执行「分析」或「应用」。"
         )
         report_layout.addWidget(self.txt_report)
-        root_layout.addWidget(report_group)
+        content_layout.addWidget(report_group)
 
         # 5. Native Maya button bars
         primary_row = QtWidgets.QHBoxLayout()
@@ -989,10 +1024,10 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
             write_clav = clav_share > 1e-6
             write_ik = True
 
-        knee_ratio = 0.96 - 0.07 * c_norm
-        cap_ratio = 0.996 - 0.021 * c_norm
+        cap_ratio = 0.996 - 0.024 * c_norm
+        knee_ratio = math_utils.clamp(0.968 - 0.108 * c_norm, 0.80, cap_ratio - 0.008)
         sigma = 5.0 * s_norm
-        smooth_start = 0.84 - 0.16 * s_norm
+        smooth_start = math_utils.clamp(0.84 - 0.16 * s_norm, 0.50, knee_ratio)
 
         prot_frames = math_utils.parse_frame_list(self.le_protected_frames.text())
         return math_utils.SmoothParams(
@@ -1074,8 +1109,14 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
             if summary.keyed_clavicle_attrs:
                 key_parts.insert(0, f"锁骨 {summary.clavicle_key_count}/{summary.total_frames}")
             lines.append(f"  关键帧数  : {' | '.join(key_parts)}")
-            if summary.used_fallback or summary.used_fallback_clavicle:
-                lines.append("  提示      : 区间原关键帧不足 2 个，已自动改用智能稀疏。")
+            fb_note = _format_fallback_note((
+                ("锁骨", summary.used_fallback_clavicle, summary.fallback_reason_clavicle),
+                ("拉伸", summary.used_fallback, summary.fallback_reason),
+            ))
+            if fb_note:
+                lines.append(f"  提示      : {fb_note}")
+            if summary.pre_auto_stretch_detected:
+                lines.append("  自动拉伸  : 检测到绑定含超伸 Auto-Stretch，已自动补足接管偏移量使绷直帧真正弯曲。")
         return "\n".join(lines)
 
     def _format_arm_report(
@@ -1117,8 +1158,12 @@ class IKElbowSmootherDialog(QtWidgets.QDialog):
                 parts.append(f"锁骨 {summary.clavicle_key_count}/{summary.total_frames}")
             if parts:
                 lines.append(f"  关键帧数  : {' | '.join(parts)}")
-            if summary.used_fallback_ik or summary.used_fallback_clavicle:
-                lines.append("  提示      : 区间原关键帧不足 2 个，已自动改用智能稀疏。")
+            fb_note = _format_fallback_note((
+                ("锁骨", summary.used_fallback_clavicle, summary.fallback_reason_clavicle),
+                ("IK", summary.used_fallback_ik, summary.fallback_reason_ik),
+            ))
+            if fb_note:
+                lines.append(f"  提示      : {fb_note}")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
